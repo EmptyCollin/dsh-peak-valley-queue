@@ -18,6 +18,10 @@ return {
  */
 
 function createClientCore(ctx, call) {
+  // Safety net: an apply-time throw must NEVER fail the loader entry (a static
+  // entry that throws at apply takes the whole plugin-set down). Any failure
+  // degrades to a log line instead.
+  try {
   const slots = ctx.get('slots')
   if (slots === undefined) return
   const layout = ctx.get('layout')
@@ -126,6 +130,24 @@ function createClientCore(ctx, call) {
       if (enabled) openPanel()
       else closePanel()
     }).catch(() => {})
+  }
+
+  // Safe slot registration: a throwing register/inject must NEVER fail the
+  // plugin's apply() — a static loader entry that throws at apply time takes
+  // the whole plugin-set down with it ("failed to apply loader entry").
+  function safeSlot(name, opts, render) {
+    if (!slots) return
+    try {
+      slots.inject(name, () => {
+        try {
+          slots.register(opts, render)
+        } catch (e) {
+          console.error('[pvq] slot ' + name + ' register failed:', e)
+        }
+      })
+    } catch (e) {
+      console.error('[pvq] slot ' + name + ' inject failed:', e)
+    }
   }
 
   // ---------- react helpers ----------
@@ -432,6 +454,10 @@ function createClientCore(ctx, call) {
   }
 
   // ---------- registration ----------
+  // Every registration goes through safeSlot so a slot-level conflict (e.g. a
+  // single seat already occupied at the same priority) degrades to a log line
+  // instead of failing apply(). The no-better-sidebar fallback uses the
+  // additive composer dock (a LIST slot), never the single `details` seat.
   if (useTab) {
     ctx.effect(() => {
       try {
@@ -450,22 +476,16 @@ function createClientCore(ctx, call) {
       }
     })
   } else {
-    slots.inject('details', () => slots.register(
-      { name: 'details' },
-      (props) => React.createElement(PvqPanel, { sessionId: props.sessionId }),
-    ))
+    safeSlot('conversation.input.dock', { name: 'conversation.input.dock', id: 'pvq-queue', order: 21 }, (props) => React.createElement(PvqPanel, { sessionId: props.sessionId }))
   }
-  slots.inject('conversation.input.left', () => slots.register(
-    { name: 'conversation.input.left', id: 'pvq-toggle', order: 0 },
-    (props) => React.createElement(SwitchButton, props),
-  ))
-  slots.inject('conversation.session.header.utilities', () => slots.register(
-    { name: 'conversation.session.header.utilities', id: 'pvq-open', order: 0 },
-    () => React.createElement(UtilitiesButton, null),
-  ))
+  safeSlot('conversation.input.left', { name: 'conversation.input.left', id: 'pvq-toggle', order: 0 }, (props) => React.createElement(SwitchButton, props))
+  safeSlot('conversation.session.header.utilities', { name: 'conversation.session.header.utilities', id: 'pvq-open', order: 0 }, () => React.createElement(UtilitiesButton, null))
 
   ctx.interval(() => refresh(), 1000)
   refresh()
+  } catch (e) {
+    console.error('[pvq] client core apply failed:', e)
+  }
 }
 
     const call = (method, args) => {

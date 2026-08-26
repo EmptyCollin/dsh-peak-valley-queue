@@ -23,6 +23,10 @@ return {
  */
 
 function createHostCore(ctx, io) {
+  // Safety net: an apply-time throw must NEVER fail the loader entry (a static
+  // entry that throws at apply takes the whole plugin-set down). Any failure
+  // degrades to a log line instead.
+  try {
   const agents = ctx.get('agents')
   const fs = ctx.get('fs')
   const shell = ctx.get('shell')
@@ -614,6 +618,9 @@ function createHostCore(ctx, io) {
     maybeDispatch()
     return { ok: true }
   })
+  } catch (e) {
+    console.error('[pvq] host core apply failed:', e)
+  }
 }
 
     const io = {
