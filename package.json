@@ -1,0 +1,60 @@
+{
+  "name": "dsh-peak-valley-queue",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 峰谷任务排队插件：开关拦截输入入队，DeepSeek API 谷段（工作日 09:00-12:00 / 14:00-18:00 之外）自动按序执行，支持编辑/删除/拖拽排序/手动送出/失败暂停恢复/严格完成标志校验，队列与配置本地持久化，UI 为 better-sidebar 页签。Peak/valley-pricing task queue with switch, valley-window auto execution, edit/delete/drag/send/pause-resume, strict completion markers, local persistence and a better-sidebar tab.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./host": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./dynamic": "./lib/dynamic-client.js",
+    "./dynamic-host": "./lib/dynamic-host.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "scripts",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node --check lib/index.js && node --check lib/client.js && node --check lib/host-core.js && node --check lib/client-core.js && node --check lib/dynamic-host.js && node --check lib/dynamic-client.js && node --check scripts/build-dynamic.mjs",
+    "build": "node scripts/build-dynamic.mjs",
+    "test": "node --check lib/index.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-client-runtime": "^0.1.0",
+    "@deepseek-ai/dsh-client-ui-conversation": "^0.1.0",
+    "react": "^18.2.0"
+  },
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "peak-valley",
+    "queue",
+    "pricing",
+    "web-ui"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

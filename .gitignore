@@ -1,0 +1,16 @@
+# Dependencies / build output
+node_modules/
+dist/
+*.log
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+
+# Temp
+.tmp/
+*.tmp
