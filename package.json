@@ -20,11 +20,12 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "node --check lib/index.js && node --check lib/client.js && node --check lib/host-core.js && node --check lib/client-core.js && node --check lib/dynamic-host.js && node --check lib/dynamic-client.js && node --check scripts/build-dynamic.mjs && node --check scripts/build-bundle.mjs && node --check lib/client.bundle.js",
-    "build": "node scripts/build-dynamic.mjs && node scripts/build-bundle.mjs && node scripts/smoke-bundle.mjs",
+    "check": "node --check lib/index.js && node --check lib/client.js && node --check lib/host-core.js && node --check lib/client-core.js && node --check lib/dynamic-host.js && node --check lib/dynamic-client.js && node --check scripts/build-dynamic.mjs && node --check scripts/build-bundle.mjs && node --check scripts/smoke-host.mjs && node --check lib/client.bundle.js",
+    "build": "node scripts/build-dynamic.mjs && node scripts/build-bundle.mjs && node scripts/smoke-bundle.mjs && node scripts/smoke-host.mjs",
     "build:client": "node scripts/build-bundle.mjs",
-    "smoke": "node scripts/smoke-bundle.mjs",
-    "test": "node scripts/build-bundle.mjs && node scripts/smoke-bundle.mjs"
+    "smoke": "node scripts/smoke-bundle.mjs && node scripts/smoke-host.mjs",
+    "smoke:host": "node scripts/smoke-host.mjs",
+    "test": "node scripts/build-bundle.mjs && node scripts/smoke-bundle.mjs && node scripts/smoke-host.mjs"
   },
   "dsh": {
     "bundle": {

@@ -1,0 +1,255 @@
+/**
+ * Host-core regression smoke test (no DSH runtime needed).
+ *
+ * Drives createHostCore() with a mock ctx / io / agents / shell and verifies
+ * the queue lifecycle end to end, with special focus on the inflation bug:
+ * a task we dispatch ourselves (source.rpcId "pvq:...") must NOT be
+ * intercepted, removed from the inbox and re-queued — that loop grew the
+ * queue by one copy per dispatch cycle and starved the real task.
+ *
+ * Run:  node scripts/smoke-host.mjs
+ */
+import { createHostCore } from '../lib/host-core.js'
+
+let failures = 0
+let checks = 0
+function ok(cond, label) {
+  checks++
+  if (cond) {
+    console.log('  PASS  ' + label)
+  } else {
+    failures++
+    console.error('  FAIL  ' + label)
+  }
+}
+
+function makeHarness() {
+  const listeners = {}
+  const intervals = []
+  let sessionAgent = null
+  const notifyRuns = []
+
+  const fire = (event, ...args) => {
+    const fns = listeners[event] || []
+    for (const fn of fns.slice()) {
+      try { fn(...args) } catch (e) { console.error('[mock] listener ' + event + ' threw:', e) }
+    }
+  }
+
+  const inbox = {
+    items: [],
+    remove(id) {
+      const i = this.items.findIndex((x) => x && x.id === id)
+      if (i >= 0) this.items.splice(i, 1)
+    },
+  }
+
+  const agent = {
+    id: 'sid-1',
+    status: 'idle',
+    inbox,
+    followupCalls: 0,
+    injectCalls: 0,
+    followup(msg) {
+      this.followupCalls++
+      // The real runtime marks the agent busy and inserts the message into the
+      // inbox, which fires inbox-inserted; simulate that so the isOurs guard
+      // is exercised exactly as in production (dispatch -> inserted -> skip).
+      this.status = 'running'
+      inbox.items.push(msg)
+      fire('agent/inbox/inserted', { agent: this, message: msg })
+    },
+    inject() { this.injectCalls++ },
+  }
+  sessionAgent = agent
+
+  // Real runtime behaviour: a send first inserts the message into the agent
+  // inbox, THEN fires agent/inbox/inserted.
+  const insert = (msg) => {
+    inbox.items.push(msg)
+    fire('agent/inbox/inserted', { agent, message: msg })
+  }
+
+  const agents = {
+    get(id) { return id === sessionAgent.id ? sessionAgent : undefined },
+  }
+
+  const shell = {
+    resolve(spec) { return spec },
+    run(spec) {
+      notifyRuns.push(spec)
+      return Promise.resolve({ exitCode: 0, timedOut: false })
+    },
+  }
+
+  const ctx = {
+    on(event, fn) { (listeners[event] = listeners[event] || []).push(fn) },
+    interval(fn) { intervals.push(fn) },
+    get(name) {
+      if (name === 'agents') return agents
+      if (name === 'shell') return shell
+      return undefined // no fs / sandboxPolicy -> persistence is a no-op
+    },
+  }
+
+  const handlers = {}
+  const io = {
+    handle(method, handler) { handlers[method] = handler },
+  }
+
+  createHostCore(ctx, io)
+
+  const rpc = async (method, args) => {
+    const h = handlers[method]
+    if (!h) throw new Error('no handler for ' + method)
+    return h(args || {})
+  }
+
+  return {
+    fire, insert, intervals, agent, agents, shell, notifyRuns,
+    rpc,
+    getState: () => rpc('get-state', {}),
+    // Force a deterministic valley: empty peak windows (23:59->23:59) are
+    // never active, and x=0 makes canAuto true for every minute of the day.
+    setupValley: async () => {
+      await rpc('set-peak', { start1: '23:59', end1: '23:59', start2: '23:59', end2: '23:59' })
+      await rpc('set-x', { xMinutes: 0 })
+    },
+    userMessage: (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user', rpcId: undefined } }),
+    claim: (msg, turn) => fire('agent/inbox/claimed', { agent, message: msg, turn }),
+    endTurn: (turn, reasonKind, reasonObj) => fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'turn/end', data: { turn, reason: { kind: reasonKind, ...(reasonObj || {}) } } }),
+    agentError: (turn) => fire('agent/error', { agent, turn }),
+  }
+}
+
+function fmt(s) {
+  return { count: s.tasks.length, statuses: s.tasks.map((t) => t.status).join(','), inflight: s.inflightTaskId, paused: s.paused, reason: s.pausedReason, inbox: null }
+}
+
+console.log('== smoke-host: enqueue -> dispatch -> no self-re-enqueue -> done ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+
+  // 1. user input enters the inbox -> intercepted, removed, queued once
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  let s = await h.getState()
+  ok(h.agent.inbox.items.length === 0, 'user message removed from inbox after interception')
+  ok(s.tasks.length === 1 && s.tasks[0].text === '任务一', 'user message queued exactly once (count=1)')
+
+  // 2. scheduler dispatch (valley + canAuto)
+  h.intervals[0]()
+  s = await h.getState()
+  ok(h.agent.followupCalls === 1, 'exactly one followup dispatched')
+  const dispatched = h.agent.inbox.items[0]
+  ok(!!dispatched && dispatched.source && typeof dispatched.source.rpcId === 'string' && dispatched.source.rpcId.indexOf('pvq') === 0,
+    'dispatched message carries pvq rpcId')
+  ok(h.agent.inbox.items.length === 1, 'dispatched message stays in the inbox (NOT removed)')
+  ok(s.tasks.length === 1, 'queue count still 1 after dispatch (no duplicate enqueue)')
+  ok(s.tasks[0].status === 'running' && s.inflightTaskId === s.tasks[0].id, 'task marked running + inflight set')
+  ok(h.agent.status === 'running', 'mock agent status running after dispatch (watchdog will not fire)')
+
+  // 3. belt & braces: the inserted event fires AGAIN for the pvq message
+  h.fire('agent/inbox/inserted', { agent: h.agent, message: dispatched })
+  s = await h.getState()
+  ok(s.tasks.length === 1 && h.agent.inbox.items.length === 1, 're-fired pvq inserted event is skipped (still 1 task, message intact)')
+
+  // 4. claim + completed turn -> task removed from queue
+  h.claim(dispatched, 7)
+  s = await h.getState()
+  ok(s.tasks.length === 1, 'inflight known after claim (turn 7)')
+  h.endTurn(7, 'completed', {})
+  s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'completed task removed from queue, not paused')
+}
+
+console.log('== smoke-host: failure pauses + drops new input + notify ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  await h.rpc('set-notify', { enabled: true, command: 'powershell -c "echo paused"' })
+
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.intervals[0]()
+  const dispatched = h.agent.inbox.items[0]
+  h.claim(dispatched, 1)
+  h.agentError(1) // agent/error during turn -> errorSeen
+  h.endTurn(1, 'error', { error: { message: 'boom' } })
+  let s = await h.getState()
+  ok(s.paused === true && s.pausedReason === 'task-failed', 'failure -> queue paused (reason task-failed)')
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'failed', 'failed task stays in queue with status failed')
+  ok(h.notifyRuns.length === 1, 'notify command ran on pause')
+
+  // paused -> new input dropped, not queued
+  const m2 = h.userMessage('m2', '任务二')
+  h.insert(m2)
+  s = await h.getState()
+  ok(s.tasks.length === 1 && !h.agent.inbox.items.some((x) => x && x.id === 'm2'), 'input dropped while paused (not queued, removed from inbox)')
+
+  // continue -> resumes and re-dispatches the failed task as pending
+  await h.rpc('continue-queue', {})
+  s = await h.getState()
+  ok(s.paused === false && s.pausedReason === null, 'continue-queue clears pause')
+  h.intervals[0]()
+  s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'running', 'resumed task dispatched again as running')
+  ok(h.notifyRuns.length === 1, 'no extra notify on resume')
+}
+
+console.log('== smoke-host: interrupt pauses ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.intervals[0]()
+  const dispatched = h.agent.inbox.items[0]
+  h.claim(dispatched, 3)
+  h.endTurn(3, 'aborted', {})
+  const s = await h.getState()
+  ok(s.paused === true && s.pausedReason === 'task-interrupted', 'aborted turn -> pause with reason task-interrupted')
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'interrupted', 'interrupted task marked and kept in queue')
+}
+
+console.log('== smoke-host: paused -> no dispatch even in valley ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.intervals[0]()
+  const dispatched = h.agent.inbox.items[0]
+  h.claim(dispatched, 1)
+  h.endTurn(1, 'aborted', {})
+  h.intervals[0]()
+  const s = await h.getState()
+  ok(s.paused === true && h.agent.followupCalls === 1, 'while paused the scheduler does not dispatch')
+}
+
+console.log('== smoke-host: switch off -> input passes through ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  const m1 = h.userMessage('m1', '普通消息')
+  h.insert(m1)
+  ok(h.agent.inbox.items.length === 1, 'switch off -> user input untouched (stays in inbox)')
+  const s = await h.getState()
+  ok(s.tasks.length === 0, 'switch off -> nothing queued')
+}
+
+console.log('')
+if (failures > 0) {
+  console.error('smoke-host: ' + failures + '/' + checks + ' checks FAILED')
+  process.exit(1)
+}
+console.log('smoke-host: all ' + checks + ' checks passed')

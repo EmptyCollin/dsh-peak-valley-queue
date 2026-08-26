@@ -262,15 +262,18 @@ function createHostCore(ctx, io) {
       state.tasks.splice(at, 0, task)
     }
   }
+  function setPaused(reason) {
+    if (!state.paused) {
+      state.paused = true
+      state.pausedReason = reason
+      runNotify()
+    }
+  }
   function failTask(task, error, index) {
     task.status = 'failed'
     task.error = error
     reinsertTask(task, index)
-    if (!state.paused) {
-      state.paused = true
-      state.pausedReason = 'task-failed'
-      runNotify()
-    }
+    setPaused('task-failed')
     scheduleSave()
     console.log('[pvq] task failed: ' + task.id + ' -> ' + error)
   }
@@ -278,6 +281,7 @@ function createHostCore(ctx, io) {
     task.status = 'interrupted'
     task.error = note
     reinsertTask(task, index)
+    setPaused('task-interrupted')
     scheduleSave()
     console.log('[pvq] task interrupted: ' + task.id + ' -> ' + note)
   }
@@ -326,7 +330,7 @@ function createHostCore(ctx, io) {
         id: messageId,
         role: 'user',
         content: [{ type: 'text', text: task.text }],
-        source: { kind: 'user', rpcId: messageId },
+        source: { kind: 'user', rpcId: 'pvq:' + task.id },
       })
       if (state.strictMode) {
         agent.inject({
@@ -404,7 +408,7 @@ function createHostCore(ctx, io) {
     const m = payload.message
     const src = m && m.source
     const isUser = m.role === 'user' && src && src.kind === 'user'
-    const isOurs = isUser && typeof src.rpcId === 'string' && src.rpcId.indexOf('pvq:') === 0
+    const isOurs = isUser && typeof src.rpcId === 'string' && src.rpcId.indexOf('pvq') === 0
     const textOnly = Array.isArray(m.content) && m.content.length > 0 && m.content.every(b => b && b.type === 'text' && typeof b.text === 'string')
     if (!isUser || isOurs || !textOnly) return
     try {
@@ -613,6 +617,13 @@ function createHostCore(ctx, io) {
     if (state.paused) {
       state.paused = false
       state.pausedReason = null
+      // Re-arm retryable tasks so "继续任务" actually resumes them in order.
+      for (const t of state.tasks) {
+        if (t.status === 'failed' || t.status === 'interrupted') {
+          t.status = 'pending'
+          t.error = null
+        }
+      }
       scheduleSave()
     }
     maybeDispatch()

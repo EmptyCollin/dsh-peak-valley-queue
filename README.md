@@ -1,6 +1,6 @@
 # dsh-peak-valley-queue
 
-DeepSeek Harness 峰谷任务排队插件。开启开关后，输入框消息不再直接发送，而是进入任务队列；定时器在 **谷段**（DeepSeek API 峰谷计价中非峰段时段）且距下一峰段超过 x 分钟时，按序自动派发；支持编辑 / 删除 / 拖拽排序 / 手动「送出」/ 失败暂停恢复 / 可选的通知命令 / 可选的严格完成标志校验。队列与配置本地持久化。UI 为 better-sidebar 页签（激活时添加并选中，停用时关闭）。
+DeepSeek Harness 峰谷任务排队插件。开启开关后，输入框消息不再直接发送，而是进入任务队列；定时器在 **谷段**（DeepSeek API 峰谷计价中非峰段时段）且距下一峰段超过 x 分钟时，按序自动派发；支持编辑 / 删除 / 拖拽排序 / 手动「送出」/ 暂停恢复（继续任务会重排失败/打断的任务）/ 可选的通知命令（任何暂停时执行）/ 可选的严格完成标志校验。队列与配置本地持久化。UI 为 better-sidebar 页签（激活时添加并选中，停用时关闭；无 better-sidebar 时回退到输入框上方折叠面板）。
 
 ## 峰谷规则（DeepSeek 官方）
 
@@ -15,8 +15,10 @@ DeepSeek Harness 峰谷任务排队插件。开启开关后，输入框消息不
 | --- | --- | --- |
 | 进行中 | 已派发，turn 未结束（含等待授权/提问） | 队列顶部显示「执行中…」，队列不派发下一个任务 |
 | 已完成 | `completed` 且无错误 | 从队列移除（结果在对话里） |
-| 打断 | `aborted`（取消/F12）/ `max-tokens`（输出截断）/ `blocked` | 插回队列标记「打断」 |
-| 失败 | `error` / `agent/error` | 插回队列标记「失败」+ 暂停 + 执行通知命令 |
+| 打断 | `aborted`（取消/F12）/ `max-tokens`（输出截断）/ `blocked` | 插回队列标记「打断」+ 暂停 |
+| 失败 | `error` / `agent/error` | 插回队列标记「失败」+ 暂停 |
+
+任何暂停（失败/打断/阻塞）都会暂停队列：新输入不再入队，且（若配置了）执行通知命令。点「继续任务」清除暂停，并把失败/打断的任务重置为待执行后按序重派。
 
 可选「严格完成校验」：派发时向模型注入完成约定（回复末尾输出 `__TASK_DONE__`，无法完成则 `__TASK_NEED_MORE__`），未检测到标志视为未完成（打断）。
 
@@ -36,17 +38,20 @@ lib/
   dynamic-client.js   # 导出 clientBody
 scripts/
   build-dynamic.mjs   # node scripts/build-dynamic.mjs 重新生成动态体
+  build-bundle.mjs    # 生成客户端静态 bundle（__ModuleLoader__ 自注册）
+  smoke-bundle.mjs    # 客户端冒烟：apply() 两场景（无/有 better-sidebar）
+  smoke-host.mjs      # 宿主核心回归（mock ctx/agents，见「开发」）
 ```
 
 ## 安装方式
 
 ### 方式 A：静态安装（重启后自动加载，推荐）
 
-1. 在 web profile 依赖中加 link，并加入 bundles：
-   `~/.dsh/profiles/web/package.json`：
-   - `"dependencies": { ..., "dsh-peak-valley-queue": "link:D:/dsh-plugin/dsh-peak-valley-queue" }`
-   - `"dsh.profile.bundles": [ ..., "dsh-peak-valley-queue" ]`
-2. 重启 dsh 服务。插件随组合自动加载（宿主注册 `/pvq/*` 路由，客户端注册页签/开关）。
+```bash
+dsh plugin --profile web add D:\dsh-plugin\dsh-peak-valley-queue
+```
+
+CLI 会写入 profile 依赖（link）、bundles 与 node_modules 链接。然后重启 dsh 服务，插件随组合自动加载（宿主注册 `/pvq/*` 路由，客户端注册页签/开关）。代码改动经 link 依赖随重启生效，无需重新 add。
 
 ### 方式 B：动态插件（无需重启，进程内临时）
 
@@ -69,6 +74,10 @@ scripts/
 ## 开发
 
 ```bash
-npm run check   # 语法检查
-npm run build   # 重新生成动态体
+npm run check    # 语法检查
+npm run build    # 重新生成动态体 + 客户端 bundle + 冒烟测试（bundle 与宿主核心）
+npm run smoke    # 仅跑冒烟测试（scripts/smoke-bundle.mjs + scripts/smoke-host.mjs）
+npm run test     # 重建 bundle 后跑全部冒烟
 ```
+
+`scripts/smoke-host.mjs` 用 mock ctx/agents 驱动宿主核心，回归覆盖：入队拦截、谷段派发、派发消息不被自身重复入队（isOurs 修复）、完成移除、失败/打断暂停、暂停时丢弃新输入、继续任务重排重派、开关关闭直通。
