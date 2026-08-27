@@ -333,6 +333,7 @@ function createHostCore(ctx, io) {
         content: [{ type: 'text', text: task.text }],
         source: { kind: 'user', rpcId: 'pvq:' + task.id },
       })
+      markSeen(messageId)
       if (state.strictMode) {
         agent.inject({
           id: 'pvqi-' + task.id,
@@ -386,6 +387,20 @@ function createHostCore(ctx, io) {
       return
     }
     run()
+  }
+  const seenMessageIds = new Map() // id -> ts (insertion order = age)
+  function markSeen(id) {
+    const now = Date.now()
+    seenMessageIds.set(id, now)
+    if (seenMessageIds.size > 500) {
+      for (const k of seenMessageIds.keys()) {
+        if (seenMessageIds.size <= 500) break
+        seenMessageIds.delete(k) // delete oldest first (Map order)
+      }
+    }
+  }
+  function isSeen(id) {
+    return seenMessageIds.has(id)
   }
   const diag = { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0, assistantEvents: 0 }
   let lastFail = null
@@ -498,11 +513,18 @@ function createHostCore(ctx, io) {
     )
     const textOnly = Array.isArray(m.content) && m.content.length > 0 && m.content.every(b => b && b.type === 'text' && typeof b.text === 'string')
     if (!isUser || isOurs || !textOnly) return
+    if (isSeen(m.id)) {
+      try {
+        payload.agent.inbox.remove(m.id)
+      } catch (e) {}
+      return
+    }
     try {
       payload.agent.inbox.remove(m.id)
     } catch (e) {
       return
     }
+    markSeen(m.id)
     addTask(extractText(m))
     console.log('[pvq] intercepted input -> queue (' + m.id + ')' + (state.paused ? ' (paused: waiting)' : ''))
     maybeDispatch()

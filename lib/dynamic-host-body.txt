@@ -381,6 +381,7 @@ function createHostCore(ctx, io) {
         content: [{ type: 'text', text: task.text }],
         source: { kind: 'user', rpcId: 'pvq:' + task.id },
       })
+      markSeen(messageId)
       if (state.strictMode) {
         agent.inject({
           id: 'pvqi-' + task.id,
@@ -440,6 +441,25 @@ function createHostCore(ctx, io) {
       return
     }
     run()
+  }
+  // Message-id dedupe against re-delivery. The approval/resume path (and any
+  // loop replay) can re-insert a message into the inbox AFTER we already took
+  // it into the queue; without this, the SAME task text gets queued twice and
+  // re-runs after the first copy completes. A re-delivered id is consumed
+  // (kept out of the agent loop) but never enqueued a second time.
+  const seenMessageIds = new Map() // id -> ts (insertion order = age)
+  function markSeen(id) {
+    const now = Date.now()
+    seenMessageIds.set(id, now)
+    if (seenMessageIds.size > 500) {
+      for (const k of seenMessageIds.keys()) {
+        if (seenMessageIds.size <= 500) break
+        seenMessageIds.delete(k) // delete oldest first (Map order)
+      }
+    }
+  }
+  function isSeen(id) {
+    return seenMessageIds.has(id)
   }
   // ---------- settle / watchdog / status ----------
   // Completion is judged from REDUNDANT signals so one missed event can never
@@ -594,11 +614,21 @@ function createHostCore(ctx, io) {
     )
     const textOnly = Array.isArray(m.content) && m.content.length > 0 && m.content.every(b => b && b.type === 'text' && typeof b.text === 'string')
     if (!isUser || isOurs || !textOnly) return
+    if (isSeen(m.id)) {
+      // Same message id already taken into the queue (approval/resume or loop
+      // replay re-delivered it): consume it again so it never reaches the
+      // agent loop, but DO NOT enqueue a second copy of the same task.
+      try {
+        payload.agent.inbox.remove(m.id)
+      } catch (e) {}
+      return
+    }
     try {
       payload.agent.inbox.remove(m.id)
     } catch (e) {
       return
     }
+    markSeen(m.id)
     // Always queue — paused or not. Silently dropping the user's message
     // (remove from inbox + discard) eats it with no trace: not in chat, not
     // in the queue, never sent. While paused the dispatch gate below keeps

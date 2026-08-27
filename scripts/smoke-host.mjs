@@ -610,6 +610,40 @@ console.log('== smoke-host: non-reentrancy followup error -> failed with lastFai
   ok(!!s.lastFail && s.lastFail.source === 'fail' && s.lastFail.error === 'boom at dispatch', 'lastFail recorded for direct failTask path')
 }
 
+console.log('== smoke-host: approval/resume re-delivery of the SAME user message id is NOT double-queued ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.rpc('set-peak-windows', { windows: [] })
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // first delivery -> queued + dispatched
+  let s = await h.getState()
+  ok(s.tasks.length === 1, 'first delivery queued exactly once')
+  h.insert(m1) // approval/resume re-delivers the SAME message object
+  s = await h.getState()
+  ok(s.tasks.length === 1 && h.agent.inbox.items.length === 1, 're-delivered same-id message is consumed but NOT re-queued')
+}
+
+console.log('== smoke-host: re-inserted dispatched copy (source normalized) after settle is NOT re-queued ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  const dispatched = h.agent.inbox.items[0]
+  h.claim(dispatched, 81)
+  h.endTurn(81, 'completed', {})
+  let s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null, 'task completed and removed')
+  // the loop re-delivers our dispatched copy with a normalized source (rpcId dropped)
+  h.insert({ id: dispatched.id, role: 'user', content: [{ type: 'text', text: '任务一' }], source: { kind: 'user' } })
+  s = await h.getState()
+  ok(s.tasks.length === 0, 're-inserted dispatched copy (normalized source) is NOT re-queued')
+}
+
 console.log('== smoke-host: force-settle last-resort cleanup ==')
 {
   const h = makeHarness()
