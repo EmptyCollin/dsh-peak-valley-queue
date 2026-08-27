@@ -418,6 +418,8 @@ function createHostCore(ctx, io) {
   // Signals 1–3 give turn/end a short window to land first so the precise
   // reason wins; then the settle proceeds.
   const diag = { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0, assistantEvents: 0 }
+  let lastFail = null
+  let lastEventTurn = null
   let lastAgentStatus = null
   let settleTimer = null
   // A freshly dispatched task needs time for the loop to open its turn; idle
@@ -470,6 +472,15 @@ function createHostCore(ctx, io) {
     if (reasonKind === 'error' && !current.sawReply) {
       const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
       failTask(task, detail, current.index)
+      lastFail = {
+        at: Date.now(),
+        source: source || 'turn/end',
+        reasonKind: reasonKind || null,
+        sawReply: current.sawReply,
+        turn: current.turn,
+        eventTurn: lastEventTurn,
+        error: detail,
+      }
       console.log('[pvq] settle ' + task.id + ' FAIL (source=' + (source || 'turn/end') + ', sawReply=' + current.sawReply + ')')
       return
     }
@@ -616,6 +627,7 @@ function createHostCore(ctx, io) {
     if (!inflight) return
     if (event.type === 'turn/end') {
       diag.turnEndEvents++
+      lastEventTurn = event.data.turn
       // claimed may never deliver its turn (different event family, not
       // guaranteed to reach dynamic hosts), so match loosely: exact turn OR
       // either side unknown. We are the only inflight on this agent, and the
@@ -628,18 +640,18 @@ function createHostCore(ctx, io) {
       }
     } else if (event.type === 'assistant/message') {
       diag.assistantEvents++
-      // The turn produced an assistant reply: that is the completed output.
-      // Adopt the turn when unknown so later events match; with the turn
-      // unknown we cannot tell messages apart, and ours is the only active
-      // turn — count any assistant message in our window as the reply.
+      // The agent produced output for our task. claimed may deliver a turn
+      // that DIFFERS from the one on this event (or the event carries a turn
+      // object), so NEVER gate sawReply on turn identity: we are the only
+      // inflight on this session, the agent was idle at dispatch, and any
+      // assistant message in our window is the reply. Output -> done; only
+      // an error with NO output may fail the task.
       if (inflight.turn === null && typeof event.data.turn === 'number') inflight.turn = event.data.turn
-      if (inflight.turn === null || event.data.turn == null || event.data.turn === inflight.turn) {
-        inflight.sawReply = true
-        if (state.strictMode) {
-          const text = extractText(event.data.message)
-          if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true
-          if (text.indexOf('__TASK_NEED_MORE__') >= 0) inflight.markerNeedMore = true
-        }
+      inflight.sawReply = true
+      if (state.strictMode) {
+        const text = extractText(event.data.message)
+        if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true
+        if (text.indexOf('__TASK_NEED_MORE__') >= 0) inflight.markerNeedMore = true
       }
     }
   })
@@ -704,6 +716,7 @@ function createHostCore(ctx, io) {
       agentFound: !!agent,
       agentStatus: agent ? agent.status : null,
       diag: { statusEvents: diag.statusEvents, turnEndEvents: diag.turnEndEvents, turnStopping: diag.turnStopping, watchdogTicks: diag.watchdogTicks, assistantEvents: diag.assistantEvents },
+      lastFail: lastFail,
       tasks: state.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null })),
       period: {
         inValley: info.inValley,

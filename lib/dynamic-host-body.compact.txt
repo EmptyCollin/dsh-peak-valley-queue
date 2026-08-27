@@ -358,6 +358,8 @@ function createHostCore(ctx, io) {
     dispatchTask(task)
   }
   const diag = { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0, assistantEvents: 0 }
+  let lastFail = null
+  let lastEventTurn = null
   let lastAgentStatus = null
   let settleTimer = null
   const IDLE_GRACE_MS = 15000
@@ -398,6 +400,15 @@ function createHostCore(ctx, io) {
     if (reasonKind === 'error' && !current.sawReply) {
       const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
       failTask(task, detail, current.index)
+      lastFail = {
+        at: Date.now(),
+        source: source || 'turn/end',
+        reasonKind: reasonKind || null,
+        sawReply: current.sawReply,
+        turn: current.turn,
+        eventTurn: lastEventTurn,
+        error: detail,
+      }
       console.log('[pvq] settle ' + task.id + ' FAIL (source=' + (source || 'turn/end') + ', sawReply=' + current.sawReply + ')')
       return
     }
@@ -509,6 +520,7 @@ function createHostCore(ctx, io) {
     if (!inflight) return
     if (event.type === 'turn/end') {
       diag.turnEndEvents++
+      lastEventTurn = event.data.turn
       const turnMatch = inflight.turn === null || event.data.turn == null || event.data.turn === inflight.turn
       console.log('[pvq] turn/end turn=' + event.data.turn + ' inflight.turn=' + inflight.turn + ' match=' + turnMatch + ' reason=' + (event.data.reason && event.data.reason.kind))
       if (turnMatch) {
@@ -518,13 +530,11 @@ function createHostCore(ctx, io) {
     } else if (event.type === 'assistant/message') {
       diag.assistantEvents++
       if (inflight.turn === null && typeof event.data.turn === 'number') inflight.turn = event.data.turn
-      if (inflight.turn === null || event.data.turn == null || event.data.turn === inflight.turn) {
-        inflight.sawReply = true
-        if (state.strictMode) {
-          const text = extractText(event.data.message)
-          if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true
-          if (text.indexOf('__TASK_NEED_MORE__') >= 0) inflight.markerNeedMore = true
-        }
+      inflight.sawReply = true
+      if (state.strictMode) {
+        const text = extractText(event.data.message)
+        if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true
+        if (text.indexOf('__TASK_NEED_MORE__') >= 0) inflight.markerNeedMore = true
       }
     }
   })
@@ -585,6 +595,7 @@ function createHostCore(ctx, io) {
       agentFound: !!agent,
       agentStatus: agent ? agent.status : null,
       diag: { statusEvents: diag.statusEvents, turnEndEvents: diag.turnEndEvents, turnStopping: diag.turnStopping, watchdogTicks: diag.watchdogTicks, assistantEvents: diag.assistantEvents },
+      lastFail: lastFail,
       tasks: state.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null })),
       period: {
         inValley: info.inValley,

@@ -524,6 +524,22 @@ console.log('== smoke-host: inbox assistant insertion alone sets sawReply (sessi
   ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'inbox assistant fallback -> REMOVED as completed (no fail)')
 }
 
+console.log('== smoke-host: assistant/message with a MISMATCHED turn still counts as the reply ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // immediate dispatch
+  h.claim(h.agent.inbox.items[0], 50) // claimed delivers turn 50
+  // the reply event carries a DIFFERENT turn (or a turn object) -> must still mark sawReply
+  h.fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'assistant/message', data: { turn: 51, step: 1, message: { content: [{ type: 'text', text: '收到测试5' }] } } })
+  h.endTurn(50, 'error', { error: { message: 'post-reply hiccup' } })
+  const s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'mismatched-turn reply -> REMOVED as completed (no fail)')
+}
+
 console.log('== smoke-host: error with NO reply anywhere still fails and pauses ==')
 {
   const h = makeHarness()
@@ -535,6 +551,7 @@ console.log('== smoke-host: error with NO reply anywhere still fails and pauses 
   h.endTurn(44, 'error', { error: { message: 'provider refused' } })
   const s = await h.getState()
   ok(s.tasks.length === 1 && s.tasks[0].status === 'failed' && s.paused === true, 'error with no reply -> FAILED and paused')
+  ok(!!s.lastFail && s.lastFail.source === 'turn/end' && s.lastFail.reasonKind === 'error' && s.lastFail.sawReply === false && s.lastFail.error === 'provider refused', 'lastFail snapshot captures the failure forensics (src/rk/saw/error)')
 }
 
 console.log('== smoke-host: force-settle last-resort cleanup ==')
