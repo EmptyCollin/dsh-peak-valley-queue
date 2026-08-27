@@ -135,14 +135,16 @@ console.log('== smoke-host: enqueue -> dispatch -> no self-re-enqueue -> done ==
   await h.rpc('set-enabled', { enabled: true })
   await h.setupValley()
 
-  // 1. user input enters the inbox -> intercepted, removed, queued once
+  // 1. user input enters the inbox -> intercepted, removed, queued once,
+  //    and dispatched IMMEDIATELY (no wait for the 10s scheduler tick)
   const m1 = h.userMessage('m1', '任务一')
   h.insert(m1)
   let s = await h.getState()
-  ok(h.agent.inbox.items.length === 0, 'user message removed from inbox after interception')
+  ok(!h.agent.inbox.items.some((x) => x && x.id === 'm1'), 'user message removed from inbox after interception')
   ok(s.tasks.length === 1 && s.tasks[0].text === '任务一', 'user message queued exactly once (count=1)')
+  ok(h.agent.followupCalls === 1 && s.tasks[0].status === 'running', 'input dispatched immediately in valley (no timer wait)')
 
-  // 2. scheduler dispatch (valley + canAuto)
+  // 2. the scheduler tick is now a no-op (already inflight)
   h.intervals[0]()
   s = await h.getState()
   ok(h.agent.followupCalls === 1, 'exactly one followup dispatched')
@@ -292,12 +294,12 @@ console.log('== smoke-host: merge-task + reorder-tasks ==')
   const h = makeHarness()
   await h.rpc('set-session', { sessionId: 'sid-1' })
   await h.rpc('set-enabled', { enabled: true })
-  await h.rpc('set-peak-windows', { windows: [] }) // no peak -> can dispatch anytime
+  await h.rpc('set-x', { xMinutes: 1440 }) // canAuto false -> added tasks stay pending
   await h.rpc('add-task', { text: '任务A' })
   await h.rpc('add-task', { text: '任务B' })
   await h.rpc('add-task', { text: '任务C' })
   let s = await h.getState()
-  ok(s.tasks.length === 3, 'three tasks queued')
+  ok(s.tasks.length === 3 && s.tasks.every(t => t.status === 'pending'), 'three tasks queued and pending (not auto-dispatched)')
   const r = await h.rpc('merge-task', { id: s.tasks[0].id })
   s = await h.getState()
   ok(r.ok === true && s.tasks.length === 2 && s.tasks[0].text === '任务A\n任务B' && s.tasks[1].text === '任务C', 'merge appends next text onto current and removes next')
@@ -307,11 +309,37 @@ console.log('== smoke-host: merge-task + reorder-tasks ==')
   await h.rpc('reorder-tasks', { ids })
   s = await h.getState()
   ok(s.tasks[0].text === '任务C' && s.tasks[1].text === '任务A\n任务B', 'reorder-tasks applies the given order')
-  h.intervals[0]()
+  // dispatch manually via send-task (bypasses canAuto), then merge the inflight item -> busy
+  await h.rpc('send-task', { id: s.tasks[0].id })
   const dispatched = h.agent.inbox.items[0]
   h.claim(dispatched, 5)
   const r3 = await h.rpc('merge-task', { id: s.tasks[0].id })
   ok(r3.ok === false && r3.reason === 'busy', 'merge of the inflight task rejected')
+}
+
+console.log('== smoke-host: preview-period flip detection + immediate dispatch after flip ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.rpc('set-peak-days', { daily: true })
+  // all-day peak -> the current time IS peak (deterministic regardless of clock)
+  await h.rpc('set-peak-windows', { windows: [{ start: '00:00', end: '23:59' }] })
+  await h.rpc('set-x', { xMinutes: 30 })
+  await h.rpc('add-task', { text: '任务A' }) // in peak -> NOT auto-dispatched
+  let s = await h.getState()
+  ok(s.period.inPeak === true && s.tasks.length === 1 && s.tasks[0].status === 'pending', 'all-day window -> in peak, added task stays pending')
+  const p1 = await h.rpc('preview-period', { windows: [] })
+  ok(p1.ok === true && p1.wasPeak === true && p1.nowValley === true && p1.canAuto === true && p1.queued === 1, 'preview detects peak->valley flip with queued task')
+  s = await h.getState()
+  ok(s.peakWindows.length === 1 && s.tasks.length === 1 && s.tasks[0].status === 'pending', 'preview did not mutate real state')
+  // a preview that stays in peak must NOT flag a flip
+  const p2 = await h.rpc('preview-period', { windows: [{ start: '00:00', end: '23:59' }] })
+  ok(p2.ok === true && p2.wasPeak === true && p2.nowValley === false, 'preview does not flag when still in peak')
+  // apply the flip for real -> queued task dispatches immediately (no timer wait)
+  await h.rpc('set-peak-windows', { windows: [] })
+  s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'running', 'after flip to valley, queued task dispatched immediately')
 }
 
 console.log('== smoke-host: completion via agent/status backstop (missed turn/end) ==')

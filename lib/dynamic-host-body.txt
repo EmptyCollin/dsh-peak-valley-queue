@@ -503,6 +503,9 @@ function createHostCore(ctx, io) {
     if (!state.paused) {
       addTask(extractText(m))
       console.log('[pvq] intercepted input -> queue (' + m.id + ')')
+      // Dispatch immediately when in valley and idle — do NOT wait for the
+      // 10s scheduler tick, or the delay reads as a stall.
+      maybeDispatch()
     } else {
       console.log('[pvq] paused: dropped input (' + m.id + ')')
     }
@@ -630,6 +633,7 @@ function createHostCore(ctx, io) {
       state.enabled = enabled
       scheduleSave()
     }
+    maybeDispatch()
     return { ok: true }
   })
   io.handle('set-x', (args) => {
@@ -637,6 +641,7 @@ function createHostCore(ctx, io) {
     if (!Number.isFinite(v)) return { ok: false, reason: 'invalid' }
     state.xMinutes = Math.max(0, Math.min(1440, Math.round(v)))
     scheduleSave()
+    maybeDispatch()
     return { ok: true }
   })
   io.handle('set-peak', (args) => {
@@ -648,6 +653,7 @@ function createHostCore(ctx, io) {
     if (a === null || b === null || c === null || d2 === null) return { ok: false, reason: 'invalid-time' }
     state.peakWindows = [{ start: padHM(a), end: padHM(b) }, { start: padHM(c), end: padHM(d2) }]
     scheduleSave()
+    maybeDispatch()
     return { ok: true }
   })
   io.handle('set-peak-windows', (args) => {
@@ -657,11 +663,13 @@ function createHostCore(ctx, io) {
     if (wins === null) return { ok: false, reason: 'invalid-time' }
     state.peakWindows = wins
     scheduleSave()
+    maybeDispatch()
     return { ok: true }
   })
   io.handle('set-peak-days', (args) => {
     state.peakDays = args && args.daily ? 'daily' : 'weekdays'
     scheduleSave()
+    maybeDispatch()
     return { ok: true }
   })
   io.handle('set-timezone', (args) => {
@@ -669,6 +677,7 @@ function createHostCore(ctx, io) {
     const v = Number(args && args.utcOffsetHours)
     if (Number.isFinite(v)) state.utcOffsetHours = Math.max(-12, Math.min(14, Math.round(v)))
     scheduleSave()
+    maybeDispatch()
     return { ok: true }
   })
   io.handle('set-strict', (args) => {
@@ -690,7 +699,46 @@ function createHostCore(ctx, io) {
     if (state.paused) return { ok: false, reason: 'paused' }
     const t = addTask(text)
     if (!t) return { ok: false, reason: 'empty' }
+    maybeDispatch()
     return { ok: true, id: t.id }
+  })
+  // Dry-run a period-affecting change (peak windows / weekend / timezone):
+  // returns whether the current time would flip from peak to valley and
+  // whether tasks would start executing — used for the confirm-before-change
+  // dialog. Never mutates real state.
+  io.handle('preview-period', (args) => {
+    const prevWasPeak = periodInfo().inPeak
+    const prev = {
+      peakWindows: state.peakWindows,
+      peakDays: state.peakDays,
+      useLocalTime: state.useLocalTime,
+      utcOffsetHours: state.utcOffsetHours,
+    }
+    try {
+      if (args && Array.isArray(args.windows)) {
+        const wins = normWindows(args.windows, null)
+        if (wins === null) return { ok: false, reason: 'invalid-time' }
+        state.peakWindows = wins
+      }
+      if (args && typeof args.daily === 'boolean') state.peakDays = args.daily ? 'daily' : 'weekdays'
+      if (args && typeof args.useLocalTime === 'boolean') state.useLocalTime = args.useLocalTime
+      if (args && Number.isFinite(Number(args.utcOffsetHours))) {
+        state.utcOffsetHours = Math.max(-12, Math.min(14, Math.round(Number(args.utcOffsetHours))))
+      }
+      const info = periodInfo()
+      return {
+        ok: true,
+        wasPeak: prevWasPeak,
+        nowValley: info.inValley,
+        canAuto: info.canAuto,
+        queued: state.tasks.length,
+      }
+    } finally {
+      state.peakWindows = prev.peakWindows
+      state.peakDays = prev.peakDays
+      state.useLocalTime = prev.useLocalTime
+      state.utcOffsetHours = prev.utcOffsetHours
+    }
   })
   io.handle('merge-task', (args) => {
     const id = args && args.id
@@ -708,6 +756,7 @@ function createHostCore(ctx, io) {
     }
     state.tasks.splice(i + 1, 1)
     scheduleSave()
+    maybeDispatch()
     return { ok: true }
   })
   io.handle('update-task', (args) => {
@@ -723,6 +772,7 @@ function createHostCore(ctx, io) {
       t.error = null
     }
     scheduleSave()
+    maybeDispatch()
     return { ok: true }
   })
   io.handle('delete-task', (args) => {

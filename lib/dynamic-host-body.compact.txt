@@ -1,0 +1,760 @@
+return {
+  inject: ['timer'],
+  apply(ctx) {
+function createHostCore(ctx, io) {
+  try {
+  const agents = ctx.get('agents')
+  const fs = ctx.get('fs')
+  const shell = ctx.get('shell')
+  const sandboxPolicy = ctx.get('sandboxPolicy')
+  let sessionId = null
+  let inflight = null
+  let writeChain = Promise.resolve()
+  let ownerId = null
+  let ownerLoaded = false
+  console.log('[pvq] host core: fs=' + !!fs + ' agents=' + !!agents + ' shell=' + !!shell + ' sandbox=' + !!sandboxPolicy)
+  const defaults = () => ({
+    version: 5,
+    enabled: false,
+    xMinutes: 30,
+    peakWindows: [
+      { start: '09:00', end: '12:00' },
+      { start: '14:00', end: '18:00' },
+    ],
+    peakDays: 'weekdays',
+    useLocalTime: true,
+    utcOffsetHours: 8,
+    strictMode: false,
+    notifyEnabled: true,
+    notifyCommand: '',
+    notifyBrowser: true,
+    paused: false,
+    pausedReason: null,
+    tasks: [],
+    inflightTaskId: null,
+  })
+  let state = defaults()
+  function evArgs(args) {
+    if (args.length >= 2 && typeof args[0] === 'string') return Array.prototype.slice.call(args, 1)
+    return Array.prototype.slice.call(args)
+  }
+  function numClamp(v, dflt, lo, hi) {
+    const x = Number(v)
+    return Number.isFinite(x) ? Math.max(lo, Math.min(hi, Math.round(x))) : dflt
+  }
+  function parseHM(s) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(s))
+    if (!m) return null
+    const h = Number(m[1])
+    const min = Number(m[2])
+    if (h > 23 || min > 59) return null
+    return h * 60 + min
+  }
+  function padHM(min) {
+    return String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0')
+  }
+  function normWindows(raw, legacy) {
+    if (Array.isArray(raw)) {
+      const wins = raw
+        .filter(w => w && typeof w.start === 'string' && typeof w.end === 'string' && parseHM(w.start) !== null && parseHM(w.end) !== null)
+        .map(w => ({ start: padHM(parseHM(w.start)), end: padHM(parseHM(w.end)) }))
+      if (wins.length === raw.length) return wins
+      return null // invalid entries present -> caller decides
+    }
+    const a = parseHM(legacy && legacy.peak1Start)
+    const b = parseHM(legacy && legacy.peak1End)
+    const c = parseHM(legacy && legacy.peak2Start)
+    const d2 = parseHM(legacy && legacy.peak2End)
+    if (a !== null && b !== null) {
+      const wins = [{ start: padHM(a), end: padHM(b) }]
+      if (c !== null && d2 !== null) wins.push({ start: padHM(c), end: padHM(d2) })
+      return wins
+    }
+    return defaults().peakWindows
+  }
+  function extractText(msg) {
+    if (!msg || !Array.isArray(msg.content)) return ''
+    return msg.content.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+  }
+  function queueDirSpec() {
+    const dir = '.dsh/peak-valley-queue'
+    if (sandboxPolicy && typeof sandboxPolicy.workspaceRoot === 'string' && sandboxPolicy.workspaceRoot) {
+      return { base: sandboxPolicy.workspaceRoot, dir }
+    }
+    return { base: null, dir }
+  }
+  function stateFileSpec() {
+    const d = queueDirSpec()
+    return { base: d.base, rel: d.dir + '/' + sessionId + '.json' }
+  }
+  function policyArg() {
+    return sandboxPolicy && typeof sandboxPolicy.resolve === 'function' ? sandboxPolicy.resolve({}) : undefined
+  }
+  async function resolveTarget(rel) {
+    const d = queueDirSpec()
+    return fs.resolve(rel, d.base ? { cwd: d.base } : undefined)
+  }
+  async function loadOwner() {
+    if (ownerLoaded || !fs) return
+    ownerLoaded = true
+    try {
+      const target = await resolveTarget('.dsh/peak-valley-queue/owner.json')
+      const info = await fs.stat(target)
+      if (!info) return
+      const data = JSON.parse(await fs.readText(target))
+      if (data && typeof data.sessionId === 'string') {
+        ownerId = data.sessionId
+        console.log('[pvq] owner loaded: ' + ownerId)
+      }
+    } catch (e) {
+      console.error('[pvq] owner load failed:', e)
+    }
+  }
+  function saveOwner() {
+    if (!fs || !ownerId) return
+    writeChain = writeChain.then(async () => {
+      try {
+        const target = await resolveTarget('.dsh/peak-valley-queue/owner.json')
+        await fs.writeText(target, JSON.stringify({ sessionId: ownerId }), undefined, undefined, policyArg())
+      } catch (e) {
+        console.error('[pvq] owner persist failed:', e)
+      }
+    })
+  }
+  async function loadState() {
+    if (!fs || !sessionId) return
+    try {
+      const spec = stateFileSpec()
+      const target = await fs.resolve(spec.rel, spec.base ? { cwd: spec.base } : undefined)
+      const info = await fs.stat(target)
+      if (!info) return
+      const text = await fs.readText(target)
+      const data = JSON.parse(text)
+      if (!data || typeof data !== 'object') return
+      const tasks = Array.isArray(data.tasks)
+        ? data.tasks.filter(t => t && typeof t.id === 'string' && typeof t.text === 'string').map(t => ({
+            id: t.id,
+            text: t.text,
+            createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
+            status: t.status === 'failed' ? 'failed' : (t.status === 'interrupted' ? 'interrupted' : 'pending'),
+            error: typeof t.error === 'string' ? t.error : null,
+          }))
+        : []
+      state = {
+        enabled: data.enabled === true,
+        xMinutes: numClamp(data.xMinutes, 30, 0, 1440),
+        peakWindows: normWindows(data.peakWindows, data) || defaults().peakWindows,
+        peakDays: data.peakDays === 'daily' ? 'daily' : 'weekdays',
+        useLocalTime: data.useLocalTime !== false,
+        utcOffsetHours: numClamp(data.utcOffsetHours, 8, -12, 14),
+        strictMode: data.strictMode === true,
+        notifyEnabled: data.notifyEnabled === true,
+        notifyCommand: typeof data.notifyCommand === 'string' ? data.notifyCommand : '',
+        notifyBrowser: data.notifyBrowser !== false,
+        paused: data.paused === true,
+        pausedReason: typeof data.pausedReason === 'string' ? data.pausedReason : null,
+        tasks,
+        inflightTaskId: null,
+      }
+      console.log('[pvq] state loaded for ' + sessionId + ': tasks=' + state.tasks.length + ' enabled=' + state.enabled + ' strict=' + state.strictMode)
+      if (data.inflightTaskId) scheduleSave()
+    } catch (e) {
+      console.error('[pvq] load failed:', e)
+    }
+  }
+  function scheduleSave() {
+    if (!fs || !sessionId) return
+    writeChain = writeChain.then(async () => {
+      try {
+        const spec = stateFileSpec()
+        const target = await fs.resolve(spec.rel, spec.base ? { cwd: spec.base } : undefined)
+        await fs.writeText(target, JSON.stringify(state, null, 2), undefined, undefined, policyArg())
+      } catch (e) {
+        console.error('[pvq] persist failed:', e)
+      }
+    })
+  }
+  function isPeakDay(dow) {
+    return state.peakDays === 'daily' || (dow >= 1 && dow <= 5)
+  }
+  function periodInfo() {
+    const nowMs = Date.now()
+    const d = new Date(nowMs)
+    const clockMs = state.useLocalTime
+      ? nowMs - d.getTimezoneOffset() * 60000
+      : nowMs + state.utcOffsetHours * 3600000
+    const clockDay = Math.floor(clockMs / 86400000)
+    const clockMin = Math.floor((clockMs % 86400000) / 60000)
+    const nowAbs = clockDay * 1440 + clockMin
+    const dow = new Date(clockMs).getUTCDay()
+    const wins = Array.isArray(state.peakWindows)
+      ? state.peakWindows.filter(w => w && parseHM(w.start) !== null && parseHM(w.end) !== null)
+        .map(w => ({ s: parseHM(w.start), e: parseHM(w.end) }))
+      : []
+    if (wins.length === 0) {
+      return { inValley: true, inPeak: false, peakDay: isPeakDay(dow), nextPeakMs: nowMs, secondsToNextPeak: 0, secondsToNextValley: 0, canAuto: true }
+    }
+    const inWindow = (min, s, e) => (s <= e ? min >= s && min < e : min >= s || min < e)
+    const peakDay = isPeakDay(dow)
+    const inPeak = peakDay && wins.some(w => inWindow(clockMin, w.s, w.e))
+    let nextPeakMin = null
+    for (let k = 0; k < 8; k++) {
+      const dayDow = (dow + k) % 7
+      if (!isPeakDay(dayDow)) continue
+      const base = (clockDay + k) * 1440
+      for (const w of wins) {
+        const b = base + w.s
+        if (b > nowAbs && (nextPeakMin === null || b < nextPeakMin)) nextPeakMin = b
+      }
+      if (nextPeakMin !== null) break
+    }
+    if (nextPeakMin === null) nextPeakMin = nowAbs + 1
+    const clockOffsetMs = clockMs - nowMs
+    const nextPeakMs = nextPeakMin * 60000 - clockOffsetMs
+    const secondsToNextPeak = Math.max(0, (nextPeakMs - nowMs) / 1000)
+    let secondsToNextValley = 0
+    if (inPeak) {
+      let endMin = null
+      for (const w of wins) {
+        if (!inWindow(clockMin, w.s, w.e)) continue
+        let m = clockDay * 1440 + w.e
+        if (m <= nowAbs) m += 1440
+        if (endMin === null || m > endMin) endMin = m
+      }
+      if (endMin !== null) {
+        secondsToNextValley = Math.max(0, (endMin * 60000 - clockOffsetMs - nowMs) / 1000)
+      }
+    }
+    return {
+      inValley: !inPeak,
+      inPeak,
+      peakDay,
+      nextPeakMs,
+      secondsToNextPeak,
+      secondsToNextValley,
+      canAuto: !inPeak && secondsToNextPeak > state.xMinutes * 60,
+    }
+  }
+  function nextTaskId() {
+    return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+  }
+  function addTask(text) {
+    const t = String(text || '').trim()
+    if (!t) return null
+    const task = { id: nextTaskId(), text: t, createdAt: Date.now(), status: 'pending', error: null }
+    state.tasks.push(task)
+    scheduleSave()
+    return task
+  }
+  function removeTask(id) {
+    const i = state.tasks.findIndex(t => t.id === id)
+    if (i >= 0) {
+      state.tasks.splice(i, 1)
+      scheduleSave()
+    }
+  }
+  function reinsertTask(task, index) {
+    if (state.tasks.indexOf(task) < 0) {
+      const at = typeof index === 'number' ? Math.max(0, Math.min(index, state.tasks.length)) : state.tasks.length
+      state.tasks.splice(at, 0, task)
+    }
+  }
+  function setPaused(reason) {
+    if (!state.paused) {
+      state.paused = true
+      state.pausedReason = reason
+      runNotify()
+    }
+  }
+  function failTask(task, error, index) {
+    task.status = 'failed'
+    task.error = error
+    reinsertTask(task, index)
+    setPaused('task-failed')
+    scheduleSave()
+    console.log('[pvq] task failed: ' + task.id + ' -> ' + error)
+  }
+  function interruptTask(task, index, note, pauseReason) {
+    task.status = 'interrupted'
+    task.error = note
+    reinsertTask(task, index)
+    setPaused(pauseReason || 'task-interrupted')
+    scheduleSave()
+    console.log('[pvq] task interrupted: ' + task.id + ' -> ' + note)
+  }
+  function runNotify() {
+    if (!state.notifyEnabled) return
+    if (!state.notifyCommand || !shell) return
+    try {
+      const spec = shell.resolve({ command: state.notifyCommand, timeoutMs: 15000 })
+      shell.run(spec).then((r) => {
+        console.log('[pvq] notify exit=' + r.exitCode + ' timedOut=' + r.timedOut)
+      }).catch((e) => {
+        console.error('[pvq] notify run failed:', e)
+      })
+    } catch (e) {
+      console.error('[pvq] notify failed:', e)
+    }
+  }
+  function dispatchTask(task) {
+    if (inflight) return false
+    const agent = agents ? agents.get(sessionId) : undefined
+    if (!agent) {
+      failTask(task, '会话代理不可用')
+      return false
+    }
+    task.status = 'running'
+    task.error = null
+    const index = state.tasks.indexOf(task)
+    const messageId = 'pvq-' + task.id
+    inflight = {
+      taskId: task.id,
+      messageId,
+      agentId: agent.id,
+      turn: null,
+      errorSeen: false,
+      markerOk: !state.strictMode,
+      markerNeedMore: false,
+      task,
+      index,
+    }
+    state.inflightTaskId = task.id
+    scheduleSave()
+    console.log('[pvq] dispatch task ' + task.id + ' -> agent ' + agent.id + ' (status ' + agent.status + ')')
+    try {
+      agent.followup({
+        id: messageId,
+        role: 'user',
+        content: [{ type: 'text', text: task.text }],
+        source: { kind: 'user', rpcId: 'pvq:' + task.id },
+      })
+      if (state.strictMode) {
+        agent.inject({
+          id: 'pvqi-' + task.id,
+          role: 'user',
+          content: [{ type: 'text', text: '【排队任务完成约定】请完成本条任务消息中的请求。任务真正完成后，在你的最终回复末尾另起一行输出 __TASK_DONE__；若无法完成、需要用户补充信息或确认，则输出 __TASK_NEED_MORE__ 并简要说明。不要在其它位置输出这两个标志。' }],
+          source: { kind: 'plugin', plugin: 'dsh-peak-valley-queue', form: 'instructions' },
+        })
+      }
+      return true
+    } catch (e) {
+      inflight = null
+      state.inflightTaskId = null
+      failTask(task, String((e && e.message) || e), index)
+      return false
+    }
+  }
+  function maybeDispatch() {
+    if (inflight || !sessionId) return
+    if (!state.enabled || state.paused) return
+    if (state.tasks.length === 0) return
+    if (!periodInfo().canAuto) return
+    const agent = agents ? agents.get(sessionId) : undefined
+    if (!agent) return
+    const task = state.tasks.find(t => t.status === 'pending')
+    if (!task) return
+    dispatchTask(task)
+  }
+  let lastAgentStatus = null
+  let idleSettleTimer = null
+  function cancelIdleSettle() {
+    if (idleSettleTimer === null) return
+    const t = idleSettleTimer
+    idleSettleTimer = null
+    try {
+      if (typeof t === 'function') t()
+      else if (typeof clearTimeout === 'function') clearTimeout(t)
+    } catch (e) {}
+  }
+  function settleFromIdle() {
+    idleSettleTimer = null
+    if (!inflight) return
+    settleInflight(inflight.turn === null ? 'blocked' : null, null)
+  }
+  function scheduleIdleSettle() {
+    cancelIdleSettle()
+    const timerSvc = ctx.get('timer')
+    if (timerSvc && typeof timerSvc.timeout === 'function') {
+      try { idleSettleTimer = timerSvc.timeout(settleFromIdle, 500) } catch (e) { idleSettleTimer = null }
+    }
+    if (idleSettleTimer === null && typeof setTimeout === 'function') {
+      idleSettleTimer = setTimeout(settleFromIdle, 500)
+    }
+  }
+  function settleInflight(reasonKind, reasonObj) {
+    if (!inflight) return
+    cancelIdleSettle()
+    const current = inflight
+    inflight = null
+    state.inflightTaskId = null
+    const task = current.task
+    if (current.errorSeen || reasonKind === 'error') {
+      const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
+      failTask(task, detail, current.index)
+      return
+    }
+    if (reasonKind === 'aborted' || reasonKind === 'max-tokens' || reasonKind === 'blocked' || (state.strictMode && !current.markerOk)) {
+      let note
+      if (state.strictMode && !current.markerOk) note = current.markerNeedMore ? '模型请求补充信息/确认（__TASK_NEED_MORE__）' : '未检测到完成标志（__TASK_DONE__）'
+      else if (reasonKind === 'aborted') note = '任务被打断（已取消）'
+      else if (reasonKind === 'max-tokens') note = '达到输出上限，任务未完成'
+      else note = '任务未进入执行'
+      interruptTask(task, current.index, note, reasonKind === 'blocked' ? 'task-blocked' : undefined)
+      maybeDispatch()
+      return
+    }
+    removeTask(current.taskId)
+    console.log('[pvq] task done (removed from queue): ' + current.taskId)
+    maybeDispatch()
+  }
+  function watchdog() {
+    if (!inflight) return
+    const agent = agents ? agents.get(sessionId) : undefined
+    if (!agent) {
+      const cur = inflight
+      inflight = null
+      state.inflightTaskId = null
+      failTask(cur.task, '会话代理已失效')
+      return
+    }
+    if (agent.status === 'idle' || lastAgentStatus === 'idle') {
+      settleInflight(inflight.turn === null ? 'blocked' : null, null)
+    }
+  }
+  ctx.on('agent/inbox/inserted', (...args) => {
+    const [payload] = evArgs(args)
+    if (!payload || !payload.agent || !payload.message) return
+    if (payload.agent.id !== sessionId) return
+    if (!state.enabled) return
+    const m = payload.message
+    const src = m && m.source
+    const isUser = m.role === 'user' && src && src.kind === 'user'
+    const isOurs = isUser && typeof src.rpcId === 'string' && src.rpcId.indexOf('pvq') === 0
+    const textOnly = Array.isArray(m.content) && m.content.length > 0 && m.content.every(b => b && b.type === 'text' && typeof b.text === 'string')
+    if (!isUser || isOurs || !textOnly) return
+    try {
+      payload.agent.inbox.remove(m.id)
+    } catch (e) {
+      return
+    }
+    if (!state.paused) {
+      addTask(extractText(m))
+      console.log('[pvq] intercepted input -> queue (' + m.id + ')')
+      maybeDispatch()
+    } else {
+      console.log('[pvq] paused: dropped input (' + m.id + ')')
+    }
+  })
+  ctx.on('agent/inbox/claimed', (...args) => {
+    const [payload] = evArgs(args)
+    if (!inflight || !payload || !payload.message || !payload.agent) return
+    if (payload.agent.id !== inflight.agentId) return
+    if (inflight.turn === null) {
+      inflight.turn = payload.turn
+      console.log('[pvq] task ' + inflight.taskId + ' claimed at turn ' + payload.turn + ' (msg ' + payload.message.id + ')')
+    }
+  })
+  ctx.on('agent/status', (...args) => {
+    const [payload] = evArgs(args)
+    if (!payload || !payload.agent || typeof payload.status !== 'string') return
+    if (payload.agent.id !== sessionId) return
+    lastAgentStatus = payload.status
+    if (payload.status === 'idle' && inflight) {
+      scheduleIdleSettle()
+    }
+  })
+  ctx.on('session/event', (...args) => {
+    const [session, event] = evArgs(args)
+    if (!event || event.type === undefined || !event.data) return
+    const evSessionId = session && session.id
+    if (evSessionId !== sessionId) {
+      if (event.type === 'turn/end') {
+        console.log('[pvq] turn/end for OTHER session ' + evSessionId + ' (ours: ' + sessionId + ') — ignored')
+      }
+      return
+    }
+    if (!inflight) return
+    if (event.type === 'turn/end') {
+      console.log('[pvq] turn/end turn=' + event.data.turn + ' inflight.turn=' + inflight.turn + ' reason=' + (event.data.reason && event.data.reason.kind))
+      if (event.data.turn === inflight.turn) {
+        const reason = event.data.reason
+        settleInflight(reason && reason.kind, reason)
+      }
+    } else if (event.type === 'assistant/message' && state.strictMode && event.data.turn === inflight.turn && inflight.turn !== null) {
+      const text = extractText(event.data.message)
+      if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true
+      if (text.indexOf('__TASK_NEED_MORE__') >= 0) inflight.markerNeedMore = true
+    }
+  })
+  ctx.on('agent/error', (...args) => {
+    const [payload] = evArgs(args)
+    if (!inflight || !payload || !payload.agent) return
+    if (payload.agent.id !== inflight.agentId) return
+    if (inflight.turn !== null && payload.turn !== inflight.turn) return
+    inflight.errorSeen = true
+    console.log('[pvq] agent/error during task ' + inflight.taskId)
+  })
+  ctx.interval(() => {
+    maybeDispatch()
+    watchdog()
+  }, 10000)
+  io.handle('set-session', async (args) => {
+    const id = args && typeof args.sessionId === 'string' ? args.sessionId : null
+    if (!id) return { ok: true, adopted: ownerId }
+    await loadOwner()
+    if (!ownerId) {
+      ownerId = id
+      saveOwner()
+      console.log('[pvq] owner pinned: ' + id)
+    }
+    if (id !== ownerId) {
+      console.log('[pvq] ignore set-session ' + id + ' (owner ' + ownerId + ')')
+      return { ok: true, adopted: ownerId }
+    }
+    sessionId = id
+    await loadState()
+    return { ok: true, adopted: ownerId }
+  })
+  io.handle('get-state', () => {
+    const info = periodInfo()
+    const agent = agents ? agents.get(sessionId) : undefined
+    const wins = Array.isArray(state.peakWindows) ? state.peakWindows : []
+    return {
+      ownerSessionId: sessionId || ownerId,
+      enabled: state.enabled,
+      xMinutes: state.xMinutes,
+      peakWindows: wins.map(w => ({ start: w.start, end: w.end })),
+      peak1Start: wins[0] ? wins[0].start : '09:00',
+      peak1End: wins[0] ? wins[0].end : '12:00',
+      peak2Start: wins[1] ? wins[1].start : '14:00',
+      peak2End: wins[1] ? wins[1].end : '18:00',
+      peakDays: state.peakDays,
+      useLocalTime: state.useLocalTime,
+      utcOffsetHours: state.utcOffsetHours,
+      strictMode: state.strictMode,
+      notifyEnabled: state.notifyEnabled,
+      notifyCommand: state.notifyCommand,
+      notifyBrowser: state.notifyBrowser,
+      paused: state.paused,
+      pausedReason: state.pausedReason,
+      inflightTaskId: state.inflightTaskId,
+      inflightTask: inflight ? { id: inflight.taskId, text: inflight.task.text } : null,
+      agentFound: !!agent,
+      agentStatus: agent ? agent.status : null,
+      tasks: state.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null })),
+      period: {
+        inValley: info.inValley,
+        inPeak: info.inPeak,
+        peakDay: info.peakDay,
+        nextPeakAt: info.nextPeakMs,
+        secondsToNextPeak: Math.round(info.secondsToNextPeak),
+        secondsToNextValley: Math.round(info.secondsToNextValley),
+        canAuto: info.canAuto,
+      },
+    }
+  })
+  io.handle('set-enabled', (args) => {
+    const enabled = !!(args && args.enabled)
+    if (state.enabled !== enabled) {
+      state.enabled = enabled
+      scheduleSave()
+    }
+    maybeDispatch()
+    return { ok: true }
+  })
+  io.handle('set-x', (args) => {
+    const v = Number(args && args.xMinutes)
+    if (!Number.isFinite(v)) return { ok: false, reason: 'invalid' }
+    state.xMinutes = Math.max(0, Math.min(1440, Math.round(v)))
+    scheduleSave()
+    maybeDispatch()
+    return { ok: true }
+  })
+  io.handle('set-peak', (args) => {
+    const a = parseHM(args && args.start1)
+    const b = parseHM(args && args.end1)
+    const c = parseHM(args && args.start2)
+    const d2 = parseHM(args && args.end2)
+    if (a === null || b === null || c === null || d2 === null) return { ok: false, reason: 'invalid-time' }
+    state.peakWindows = [{ start: padHM(a), end: padHM(b) }, { start: padHM(c), end: padHM(d2) }]
+    scheduleSave()
+    maybeDispatch()
+    return { ok: true }
+  })
+  io.handle('set-peak-windows', (args) => {
+    const raw = Array.isArray(args && args.windows) ? args.windows : null
+    if (raw === null) return { ok: false, reason: 'invalid' }
+    const wins = normWindows(raw, null)
+    if (wins === null) return { ok: false, reason: 'invalid-time' }
+    state.peakWindows = wins
+    scheduleSave()
+    maybeDispatch()
+    return { ok: true }
+  })
+  io.handle('set-peak-days', (args) => {
+    state.peakDays = args && args.daily ? 'daily' : 'weekdays'
+    scheduleSave()
+    maybeDispatch()
+    return { ok: true }
+  })
+  io.handle('set-timezone', (args) => {
+    state.useLocalTime = !!(args && args.useLocalTime)
+    const v = Number(args && args.utcOffsetHours)
+    if (Number.isFinite(v)) state.utcOffsetHours = Math.max(-12, Math.min(14, Math.round(v)))
+    scheduleSave()
+    maybeDispatch()
+    return { ok: true }
+  })
+  io.handle('set-strict', (args) => {
+    state.strictMode = !!(args && args.enabled)
+    scheduleSave()
+    return { ok: true }
+  })
+  io.handle('set-notify', (args) => {
+    if (args && typeof args.enabled === 'boolean') state.notifyEnabled = args.enabled
+    if (args && typeof args.command === 'string') state.notifyCommand = args.command
+    if (args && typeof args.browser === 'boolean') state.notifyBrowser = args.browser
+    scheduleSave()
+    return { ok: true }
+  })
+  io.handle('add-task', (args) => {
+    const text = typeof (args && args.text) === 'string' ? args.text.trim() : ''
+    if (!text) return { ok: false, reason: 'empty' }
+    if (!state.enabled) return { ok: false, reason: 'disabled' }
+    if (state.paused) return { ok: false, reason: 'paused' }
+    const t = addTask(text)
+    if (!t) return { ok: false, reason: 'empty' }
+    maybeDispatch()
+    return { ok: true, id: t.id }
+  })
+  io.handle('preview-period', (args) => {
+    const prevWasPeak = periodInfo().inPeak
+    const prev = {
+      peakWindows: state.peakWindows,
+      peakDays: state.peakDays,
+      useLocalTime: state.useLocalTime,
+      utcOffsetHours: state.utcOffsetHours,
+    }
+    try {
+      if (args && Array.isArray(args.windows)) {
+        const wins = normWindows(args.windows, null)
+        if (wins === null) return { ok: false, reason: 'invalid-time' }
+        state.peakWindows = wins
+      }
+      if (args && typeof args.daily === 'boolean') state.peakDays = args.daily ? 'daily' : 'weekdays'
+      if (args && typeof args.useLocalTime === 'boolean') state.useLocalTime = args.useLocalTime
+      if (args && Number.isFinite(Number(args.utcOffsetHours))) {
+        state.utcOffsetHours = Math.max(-12, Math.min(14, Math.round(Number(args.utcOffsetHours))))
+      }
+      const info = periodInfo()
+      return {
+        ok: true,
+        wasPeak: prevWasPeak,
+        nowValley: info.inValley,
+        canAuto: info.canAuto,
+        queued: state.tasks.length,
+      }
+    } finally {
+      state.peakWindows = prev.peakWindows
+      state.peakDays = prev.peakDays
+      state.useLocalTime = prev.useLocalTime
+      state.utcOffsetHours = prev.utcOffsetHours
+    }
+  })
+  io.handle('merge-task', (args) => {
+    const id = args && args.id
+    const i = state.tasks.findIndex(t => t.id === id)
+    if (i < 0) return { ok: false, reason: 'not-found' }
+    if (state.inflightTaskId === id) return { ok: false, reason: 'busy' }
+    const next = state.tasks[i + 1]
+    if (!next) return { ok: false, reason: 'no-next' }
+    if (state.inflightTaskId === next.id) return { ok: false, reason: 'busy' }
+    const t = state.tasks[i]
+    t.text = t.text + '\n' + next.text
+    if (t.status === 'failed' || t.status === 'interrupted') {
+      t.status = 'pending'
+      t.error = null
+    }
+    state.tasks.splice(i + 1, 1)
+    scheduleSave()
+    maybeDispatch()
+    return { ok: true }
+  })
+  io.handle('update-task', (args) => {
+    const id = args && args.id
+    const text = typeof (args && args.text) === 'string' ? args.text.trim() : ''
+    if (!id || !text) return { ok: false, reason: 'invalid' }
+    if (state.inflightTaskId === id) return { ok: false, reason: 'busy' }
+    const t = state.tasks.find(x => x.id === id)
+    if (!t) return { ok: false, reason: 'not-found' }
+    t.text = text
+    if (t.status === 'failed' || t.status === 'interrupted') {
+      t.status = 'pending'
+      t.error = null
+    }
+    scheduleSave()
+    maybeDispatch()
+    return { ok: true }
+  })
+  io.handle('delete-task', (args) => {
+    const id = args && args.id
+    if (!id) return { ok: false }
+    if (state.inflightTaskId === id) return { ok: false, reason: 'busy' }
+    removeTask(id)
+    return { ok: true }
+  })
+  io.handle('reorder-tasks', (args) => {
+    const ids = Array.isArray(args && args.ids) ? args.ids.filter(x => typeof x === 'string') : []
+    if (ids.length === 0) return { ok: true }
+    const byId = new Map(state.tasks.map(t => [t.id, t]))
+    const next = []
+    for (const id of ids) {
+      const t = byId.get(id)
+      if (t) {
+        next.push(t)
+        byId.delete(id)
+      }
+    }
+    for (const t of byId.values()) next.push(t)
+    state.tasks = next
+    scheduleSave()
+    return { ok: true }
+  })
+  io.handle('send-task', (args) => {
+    const id = args && args.id
+    const t = state.tasks.find(x => x.id === id)
+    if (!t) return { ok: false, reason: 'not-found' }
+    if (inflight) return { ok: false, reason: 'busy' }
+    if (t.status === 'failed' || t.status === 'interrupted') {
+      t.status = 'pending'
+      t.error = null
+    }
+    return { ok: dispatchTask(t) }
+  })
+  io.handle('continue-queue', () => {
+    if (state.paused) {
+      state.paused = false
+      state.pausedReason = null
+      for (const t of state.tasks) {
+        if (t.status === 'failed' || t.status === 'interrupted') {
+          t.status = 'pending'
+          t.error = null
+        }
+      }
+      scheduleSave()
+    }
+    maybeDispatch()
+    return { ok: true }
+  })
+  } catch (e) {
+    console.error('[pvq] host core apply failed:', e)
+  }
+}
+    const io = {
+      handle(method, handler) {
+        if (typeof harness !== 'undefined' && harness && typeof harness.handle === 'function') harness.handle(method, handler)
+      },
+    }
+    createHostCore(ctx, io)
+  },
+}
