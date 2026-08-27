@@ -12,7 +12,6 @@ function createHostCore(ctx, io) {
   let writeChain = Promise.resolve()
   let ownerId = null
   let ownerLoaded = false
-  console.log('[pvq] host core: fs=' + !!fs + ' agents=' + !!agents + ' shell=' + !!shell + ' sandbox=' + !!sandboxPolicy)
   const defaults = () => ({
     version: 5,
     enabled: false,
@@ -104,7 +103,6 @@ function createHostCore(ctx, io) {
       const data = JSON.parse(await fs.readText(target))
       if (data && typeof data.sessionId === 'string') {
         ownerId = data.sessionId
-        console.log('[pvq] owner loaded: ' + ownerId)
       }
     } catch (e) {
       console.error('[pvq] owner load failed:', e)
@@ -156,7 +154,6 @@ function createHostCore(ctx, io) {
         tasks,
         inflightTaskId: null,
       }
-      console.log('[pvq] state loaded for ' + sessionId + ': tasks=' + state.tasks.length + ' enabled=' + state.enabled + ' strict=' + state.strictMode)
       if (data.inflightTaskId) scheduleSave()
     } catch (e) {
       console.error('[pvq] load failed:', e)
@@ -296,9 +293,7 @@ function createHostCore(ctx, io) {
     if (!state.notifyCommand || !shell) return
     try {
       const spec = shell.resolve({ command: state.notifyCommand, timeoutMs: 15000 })
-      shell.run(spec).then((r) => {
-        console.log('[pvq] notify exit=' + r.exitCode + ' timedOut=' + r.timedOut)
-      }).catch((e) => {
+      shell.run(spec).then(() => {}).catch((e) => {
         console.error('[pvq] notify run failed:', e)
       })
     } catch (e) {
@@ -331,7 +326,6 @@ function createHostCore(ctx, io) {
     }
     state.inflightTaskId = task.id
     scheduleSave()
-    console.log('[pvq] dispatch task ' + task.id + ' -> agent ' + agent.id + ' (status ' + agent.status + ')')
     try {
       agent.followup({
         id: messageId,
@@ -467,7 +461,6 @@ function createHostCore(ctx, io) {
       return
     }
     removeTask(current.taskId)
-    console.log('[pvq] settle ' + current.taskId + ' DONE (removed, source=' + (source || 'turn/end') + ', errorSeen=' + current.errorSeen + ')')
     maybeDispatch()
   }
   function watchdog() {
@@ -483,7 +476,6 @@ function createHostCore(ctx, io) {
     const since = Date.now() - (inflight.dispatchedAt || 0)
     if (since < IDLE_GRACE_MS) return
     diag.watchdogTicks++
-    console.log('[pvq] watchdog: status=' + agent.status + ' last=' + lastAgentStatus + ' since=' + since + 'ms turn=' + inflight.turn + ' (task ' + inflight.taskId + ')')
     if (agent.status === 'idle' || lastAgentStatus === 'idle') {
       settleInflight(null, null, 'watchdog')
     }
@@ -521,7 +513,6 @@ function createHostCore(ctx, io) {
     if (payload.agent.id !== inflight.agentId) return
     if (inflight.turn === null) {
       inflight.turn = payload.turn
-      console.log('[pvq] task ' + inflight.taskId + ' claimed at turn ' + payload.turn + ' (msg ' + payload.message.id + ')')
     }
   })
   ctx.on('agent/status', (...args) => {
@@ -546,7 +537,6 @@ function createHostCore(ctx, io) {
     if (payload.agent.id !== inflight.agentId) return
     diag.turnStopping++
     if (payload.turn === inflight.turn) {
-      console.log('[pvq] turn-stopping turn=' + payload.turn + ' (task ' + inflight.taskId + ')')
       scheduleSettle('turn-stopping')
     }
   })
@@ -554,18 +544,12 @@ function createHostCore(ctx, io) {
     const [session, event] = evArgs(args)
     if (!event || event.type === undefined || !event.data) return
     const evSessionId = session && session.id
-    if (evSessionId !== sessionId) {
-      if (event.type === 'turn/end') {
-        console.log('[pvq] turn/end for OTHER session ' + evSessionId + ' (ours: ' + sessionId + ') — ignored')
-      }
-      return
-    }
+    if (evSessionId !== sessionId) return
     if (!inflight) return
     if (event.type === 'turn/end') {
       diag.turnEndEvents++
       lastEventTurn = event.data.turn
       const turnMatch = inflight.turn === null || event.data.turn == null || event.data.turn === inflight.turn
-      console.log('[pvq] turn/end turn=' + event.data.turn + ' inflight.turn=' + inflight.turn + ' match=' + turnMatch + ' reason=' + (event.data.reason && event.data.reason.kind))
       if (turnMatch) {
         const reason = event.data.reason
         settleInflight(reason && reason.kind, reason)
@@ -600,10 +584,8 @@ function createHostCore(ctx, io) {
     if (!ownerId) {
       ownerId = id
       saveOwner()
-      console.log('[pvq] owner pinned: ' + id)
     }
     if (id !== ownerId) {
-      console.log('[pvq] ignore set-session ' + id + ' (owner ' + ownerId + ')')
       return { ok: true, adopted: ownerId }
     }
     sessionId = id

@@ -310,12 +310,10 @@ function createClientCore(ctx, call) {
     if (shared.current && shared.current.enabled) {
       try { sb.openTab({ type: 'pvq-queue', title: '峰谷排队' }) } catch (e) {}
     }
-    console.log('[pvq] panel root: sidebar tab')
   }
   function setupFloatMode() {
     const d = safeSlot('shell.overlay', { name: 'shell.overlay', id: 'pvq-float', order: 20 }, () => React.createElement(FloatingSidebar, null))
     panel = { kind: 'float', dispose: () => { if (d) { try { d() } catch (e) {} } } }
-    console.log('[pvq] panel root: self-built floating sidebar (no sidebar service)')
   }
   function updatePanelMode() {
     const sb = findSidebar()
@@ -730,10 +728,6 @@ function createClientCore(ctx, call) {
           })),
         )
       : React.createElement('div', { className: 'pvq-empty' }, '队列为空')) : null
-    const diagLine = st.diag ? React.createElement('div', { className: 'pvq-diag', title: '完成信号计数：s=agent/status, e=turn/end, t=turn-stopping, w=watchdog, a=assistant/message' },
-      'sig s=' + st.diag.statusEvents + ' e=' + st.diag.turnEndEvents + ' t=' + st.diag.turnStopping + ' w=' + st.diag.watchdogTicks + ' a=' + st.diag.assistantEvents + '｜agent=' + (st.agentStatus || '-')) : null
-    const failLine = st.lastFail ? React.createElement('div', { className: 'pvq-diag', style: { color: 'var(--dsw-alias-state-error-primary,#e5484d)' } },
-      'last: src=' + st.lastFail.source + ' rk=' + (st.lastFail.reasonKind || '-') + ' saw=' + (st.lastFail.sawReply ? 1 : 0) + ' turn=' + String(st.lastFail.turn) + ' ev=' + String(st.lastFail.eventTurn) + '｜' + String(st.lastFail.error)) : null
     const notice = u && u.forceNotice ? React.createElement('div', { className: 'pvq-notice' }, u.forceNotice) : null
     return React.createElement('div', { className: 'pvq-panel' },
       React.createElement('div', { className: 'pvq-panel-header' },
@@ -743,8 +737,6 @@ function createClientCore(ctx, call) {
         React.createElement('button', { className: 'pvq-btn', onClick: onToggle, title: '总开关' }, '关闭'),
       ),
       status,
-      diagLine,
-      failLine,
       notice,
       configHeader,
       showConfig ? React.createElement(ConfigSection, null) : null,
