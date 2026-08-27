@@ -366,6 +366,7 @@ function createHostCore(ctx, io) {
       markerNeedMore: false,
       task,
       index,
+      dispatchedAt: Date.now(),
     }
     state.inflightTaskId = task.id
     scheduleSave()
@@ -414,6 +415,12 @@ function createHostCore(ctx, io) {
   //   3. the 10s watchdog — backstop for a turn that never started.
   let lastAgentStatus = null
   let idleSettleTimer = null
+  // A freshly dispatched task needs time for the loop to open its turn; idle
+  // signals inside this window are stale leftovers from the PREVIOUS turn and
+  // must NOT settle the new inflight task (that raced the queue into wrongly
+  // deleting or interrupting the just-dispatched task).
+  const IDLE_GRACE_MS = 15000
+  const IDLE_SETTLE_MS = 1200
   function cancelIdleSettle() {
     if (idleSettleTimer === null) return
     const t = idleSettleTimer
@@ -426,28 +433,30 @@ function createHostCore(ctx, io) {
   function settleFromIdle() {
     idleSettleTimer = null
     if (!inflight) return
-    settleInflight(inflight.turn === null ? 'blocked' : null, null)
+    if (lastAgentStatus !== 'idle') return // a new turn started meanwhile
+    settleInflight(inflight.turn === null ? 'blocked' : null, null, 'idle')
   }
   function scheduleIdleSettle() {
     cancelIdleSettle()
     const timerSvc = ctx.get('timer')
     if (timerSvc && typeof timerSvc.timeout === 'function') {
-      try { idleSettleTimer = timerSvc.timeout(settleFromIdle, 500) } catch (e) { idleSettleTimer = null }
+      try { idleSettleTimer = timerSvc.timeout(settleFromIdle, IDLE_SETTLE_MS) } catch (e) { idleSettleTimer = null }
     }
     if (idleSettleTimer === null && typeof setTimeout === 'function') {
-      idleSettleTimer = setTimeout(settleFromIdle, 500)
+      idleSettleTimer = setTimeout(settleFromIdle, IDLE_SETTLE_MS)
     }
   }
-  function settleInflight(reasonKind, reasonObj) {
+  function settleInflight(reasonKind, reasonObj, source) {
     if (!inflight) return
     cancelIdleSettle()
     const current = inflight
     inflight = null
     state.inflightTaskId = null
     const task = current.task
-    if (current.errorSeen || reasonKind === 'error') {
+    if (reasonKind === 'error' || (reasonKind == null && current.errorSeen)) {
       const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
       failTask(task, detail, current.index)
+      console.log('[pvq] settle ' + task.id + ' FAIL (source=' + (source || 'turn/end') + ')')
       return
     }
     if (reasonKind === 'aborted' || reasonKind === 'max-tokens' || reasonKind === 'blocked' || (state.strictMode && !current.markerOk)) {
@@ -457,11 +466,12 @@ function createHostCore(ctx, io) {
       else if (reasonKind === 'max-tokens') note = '达到输出上限，任务未完成'
       else note = '任务未进入执行'
       interruptTask(task, current.index, note, reasonKind === 'blocked' ? 'task-blocked' : undefined)
+      console.log('[pvq] settle ' + task.id + ' INTERRUPT (' + reasonKind + ', source=' + (source || 'turn/end') + ')')
       maybeDispatch()
       return
     }
     removeTask(current.taskId)
-    console.log('[pvq] task done (removed from queue): ' + current.taskId)
+    console.log('[pvq] settle ' + current.taskId + ' DONE (removed, source=' + (source || 'turn/end') + ', errorSeen=' + current.errorSeen + ')')
     maybeDispatch()
   }
   function watchdog() {
@@ -474,10 +484,13 @@ function createHostCore(ctx, io) {
       failTask(cur.task, '会话代理已失效')
       return
     }
+    // Freshness gate: the task may still be starting (claim/turn not yet open).
+    const since = Date.now() - (inflight.dispatchedAt || 0)
+    if (since < IDLE_GRACE_MS) return
     // agent.status may not be a live readable property on the registry object;
     // lastAgentStatus (from agent/status events) is the reliable idle signal.
     if (agent.status === 'idle' || lastAgentStatus === 'idle') {
-      settleInflight(inflight.turn === null ? 'blocked' : null, null)
+      settleInflight(inflight.turn === null ? 'blocked' : null, null, 'watchdog')
     }
   }
 
@@ -527,9 +540,18 @@ function createHostCore(ctx, io) {
     if (!payload || !payload.agent || typeof payload.status !== 'string') return
     if (payload.agent.id !== sessionId) return
     lastAgentStatus = payload.status
+    if (payload.status === 'running') {
+      // a new turn started: drop any pending idle settle from the old turn
+      cancelIdleSettle()
+      return
+    }
     if (payload.status === 'idle' && inflight) {
+      const since = Date.now() - (inflight.dispatchedAt || 0)
       // turn/end should land right after the turn closes with the precise
-      // reason; give it a short window, then settle from idle.
+      // reason; give it a short window, then settle from idle. An idle while
+      // the task is still starting (unclaimed, inside the grace window) is a
+      // stale leftover from the previous turn — ignore it.
+      if (inflight.turn === null && since < IDLE_GRACE_MS) return
       scheduleIdleSettle()
     }
   })

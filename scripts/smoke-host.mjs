@@ -350,7 +350,6 @@ console.log('== smoke-host: completion via agent/status backstop (missed turn/en
   await h.setupValley()
   const m1 = h.userMessage('m1', '任务一')
   h.insert(m1)
-  h.intervals[0]()
   // claim arrives with a NORMALIZED message id (the loop rewrites ids) —
   // the turn must still be recorded
   h.fire('agent/inbox/claimed', { agent: h.agent, message: { id: 'rewritten-id', role: 'user', content: [] }, turn: 11 })
@@ -358,7 +357,7 @@ console.log('== smoke-host: completion via agent/status backstop (missed turn/en
   ok(s.tasks.length === 1 && s.inflightTaskId !== null, 'claim with rewritten message id still tracked')
   // NO turn/end event at all — only the agent flipping idle
   h.status('idle')
-  await new Promise((r) => setTimeout(r, 700))
+  await new Promise((r) => setTimeout(r, 1500))
   s = await h.getState()
   ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'agent idle backstop settles the completed task (queue not blocked)')
   // the next task auto-dispatches right after
@@ -368,19 +367,44 @@ console.log('== smoke-host: completion via agent/status backstop (missed turn/en
   ok(s.tasks.length === 1 && s.tasks[0].status === 'running', 'next task auto-dispatched after settle')
 }
 
-console.log('== smoke-host: unclaimed task + idle -> blocked interrupt ==')
+console.log('== smoke-host: stale idle right after dispatch is ignored (race fix) ==')
 {
   const h = makeHarness()
   await h.rpc('set-session', { sessionId: 'sid-1' })
   await h.rpc('set-enabled', { enabled: true })
   await h.setupValley()
   const m1 = h.userMessage('m1', '任务一')
-  h.insert(m1)
-  h.intervals[0]() // dispatched but never claimed
+  h.insert(m1) // immediate dispatch; task unclaimed, fresh
+  // an idle event from the PREVIOUS turn arrives while this task is still
+  // starting -> must NOT settle it (previously raced into wrong delete/interrupt)
   h.status('idle')
-  await new Promise((r) => setTimeout(r, 700))
+  await new Promise((r) => setTimeout(r, 1500))
+  let s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'running' && !s.paused, 'stale idle right after dispatch does NOT settle the fresh task')
+  // a 'running' status cancels any pending idle settle
+  h.status('running')
+  h.status('idle')
+  await new Promise((r) => setTimeout(r, 1500))
+  s = await h.getState()
+  ok(s.tasks.length === 1 && s.inflightTaskId !== null, 'running -> idle with claimed turn still tracked for settle')
+}
+
+console.log('== smoke-host: unclaimed task + idle beyond grace -> blocked interrupt ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // immediate dispatch; never claimed
+  // simulate 20s elapsed without the turn ever opening
+  const realNow = Date.now
+  Date.now = () => realNow() + 20000
+  h.status('idle')
+  await new Promise((r) => setTimeout(r, 1500))
+  Date.now = realNow
   const s = await h.getState()
-  ok(s.paused === true && s.pausedReason === 'task-blocked' && s.tasks.length === 1 && s.tasks[0].status === 'interrupted', 'unclaimed task + idle -> blocked interrupt + pause')
+  ok(s.paused === true && s.pausedReason === 'task-blocked' && s.tasks.length === 1 && s.tasks[0].status === 'interrupted', 'unclaimed task idle beyond grace -> blocked interrupt + pause')
 }
 
 console.log('== smoke-host: switch off -> input passes through ==')
