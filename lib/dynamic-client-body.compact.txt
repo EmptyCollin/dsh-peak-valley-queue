@@ -128,15 +128,12 @@ function createClientCore(ctx, call) {
   function stuckCheck() {
     const s = shared.current
     if (!s || !s.inflightTaskId || !s.inflightSince) return
-    const age = Date.now() - s.inflightSince
-    const idleStuck = s.agentStatus === 'idle' && age > 10 * 1000
-    const hardStuck = age > 5 * 60 * 1000 // queue must advance no matter what
-    if (idleStuck || hardStuck) {
+    if (s.agentStatus === 'idle' && Date.now() - s.inflightSince > 10 * 1000) {
       if (Date.now() - lastForceAt < 30 * 1000) return
       lastForceAt = Date.now()
-      console.log('[pvq] client force-settle stuck inflight ' + s.inflightTaskId + ' (age=' + age + 'ms)')
+      console.log('[pvq] client force-settle stuck inflight ' + s.inflightTaskId)
       call('force-settle', { id: s.inflightTaskId }).then((r) => {
-        if (r && r.settled) showForceNotice('已自动清理卡住的任务（' + (idleStuck ? '代理空闲但完成信号未到' : '超时未完成，队列已前进') + '）')
+        if (r && r.settled) showForceNotice('已自动清理：代理已空闲但完成信号未到')
         refresh()
       }).catch(() => {})
     }
