@@ -1,7 +1,7 @@
 return {
   inject: ['timer'],
   apply(ctx) {
-function createHostCore(ctx, io) {
+function createHostCore(ctx, io, opts) {
   try {
   const agents = ctx.get('agents')
   const fs = () => ctx.get('fs')
@@ -76,6 +76,9 @@ function createHostCore(ctx, io) {
     return msg.content.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
   }
   function queueDirSpec() {
+    if (opts && opts.storeBase) {
+      return { base: opts.storeBase, dir: 'peak-valley-queue' }
+    }
     const dir = '.dsh/peak-valley-queue'
     const sp = sandboxPolicy()
     if (sp && typeof sp.workspaceRoot === 'string' && sp.workspaceRoot) {
@@ -89,7 +92,8 @@ function createHostCore(ctx, io) {
   }
   function policyArg() {
     const sp = sandboxPolicy()
-    return sp && typeof sp.resolve === 'function' ? sp.resolve({}) : undefined
+    if (!sp || typeof sp.resolve !== 'function') return undefined
+    return opts && opts.storeBase ? sp.resolve({ mode: 'danger-full-access' }) : sp.resolve({})
   }
   async function resolveTarget(rel) {
     const d = queueDirSpec()
@@ -99,7 +103,7 @@ function createHostCore(ctx, io) {
     if (ownerLoaded || !fs()) return
     ownerLoaded = true
     try {
-      const target = await resolveTarget('.dsh/peak-valley-queue/owner.json')
+      const target = await resolveTarget(queueDirSpec().dir + '/owner.json')
       const info = await fs().stat(target)
       if (!info) return
       const data = JSON.parse(await fs().readText(target))
@@ -114,7 +118,7 @@ function createHostCore(ctx, io) {
     if (!fs() || !ownerId) return
     writeChain = writeChain.then(async () => {
       try {
-        const target = await resolveTarget('.dsh/peak-valley-queue/owner.json')
+        const target = await resolveTarget(queueDirSpec().dir + '/owner.json')
         await fs().writeText(target, JSON.stringify({ sessionId: ownerId }), undefined, undefined, policyArg())
       } catch (e) {
         console.error('[pvq] owner persist failed:', e)

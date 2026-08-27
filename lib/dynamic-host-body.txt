@@ -22,7 +22,7 @@ return {
  *   - dynamic runner  -> harness.handle (see the generated dynamic body).
  */
 
-function createHostCore(ctx, io) {
+function createHostCore(ctx, io, opts) {
   // Safety net: an apply-time throw must NEVER fail the loader entry (a static
   // entry that throws at apply takes the whole plugin-set down). Any failure
   // degrades to a log line instead.
@@ -114,6 +114,13 @@ function createHostCore(ctx, io) {
 
   // ---------- persistence ----------
   function queueDirSpec() {
+    // Static install passes opts.storeBase (the DSH data dir, e.g. ~/.dsh)
+    // so state NEVER lands in the user's workspace files (the web workspace
+    // root is often the Desktop). Without it we fall back to
+    // <workspaceRoot>/.dsh/peak-valley-queue for the dynamic/dev form.
+    if (opts && opts.storeBase) {
+      return { base: opts.storeBase, dir: 'peak-valley-queue' }
+    }
     const dir = '.dsh/peak-valley-queue'
     const sp = sandboxPolicy()
     if (sp && typeof sp.workspaceRoot === 'string' && sp.workspaceRoot) {
@@ -127,7 +134,9 @@ function createHostCore(ctx, io) {
   }
   function policyArg() {
     const sp = sandboxPolicy()
-    return sp && typeof sp.resolve === 'function' ? sp.resolve({}) : undefined
+    if (!sp || typeof sp.resolve !== 'function') return undefined
+    // Writes outside the workspace (the DSH data dir) need a wider policy.
+    return opts && opts.storeBase ? sp.resolve({ mode: 'danger-full-access' }) : sp.resolve({})
   }
   async function resolveTarget(rel) {
     const d = queueDirSpec()
@@ -137,7 +146,7 @@ function createHostCore(ctx, io) {
     if (ownerLoaded || !fs()) return
     ownerLoaded = true
     try {
-      const target = await resolveTarget('.dsh/peak-valley-queue/owner.json')
+      const target = await resolveTarget(queueDirSpec().dir + '/owner.json')
       const info = await fs().stat(target)
       if (!info) return
       const data = JSON.parse(await fs().readText(target))
@@ -152,7 +161,7 @@ function createHostCore(ctx, io) {
     if (!fs() || !ownerId) return
     writeChain = writeChain.then(async () => {
       try {
-        const target = await resolveTarget('.dsh/peak-valley-queue/owner.json')
+        const target = await resolveTarget(queueDirSpec().dir + '/owner.json')
         await fs().writeText(target, JSON.stringify({ sessionId: ownerId }), undefined, undefined, policyArg())
       } catch (e) {
         console.error('[pvq] owner persist failed:', e)
