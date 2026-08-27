@@ -69,15 +69,52 @@ function makeHarness() {
   }
   sessionAgent = agent
 
+  // Second mock agent (sid-2) for per-session independence tests.
+  const inbox2 = {
+    items: [],
+    remove(id) {
+      const i = this.items.findIndex((x) => x && x.id === id)
+      if (i >= 0) this.items.splice(i, 1)
+    },
+  }
+  const agent2 = {
+    id: 'sid-2',
+    status: 'idle',
+    inbox: inbox2,
+    followupCalls: 0,
+    injectCalls: 0,
+    followup(msg) {
+      this.followupCalls++
+      if (this.throwFollowupOnce) {
+        const err = this.throwFollowupOnce
+        this.throwFollowupOnce = null
+        throw new Error(err)
+      }
+      this.status = 'running'
+      fire('agent/status', { agent: this, status: 'running' })
+      inbox2.items.push(msg)
+      fire('agent/inbox/inserted', { agent: this, message: msg })
+    },
+    inject() { this.injectCalls++ },
+  }
+
   // Real runtime behaviour: a send first inserts the message into the agent
   // inbox, THEN fires agent/inbox/inserted.
   const insert = (msg) => {
     inbox.items.push(msg)
     fire('agent/inbox/inserted', { agent, message: msg })
   }
+  const insertFor = (ag, msg) => {
+    ag.inbox.items.push(msg)
+    fire('agent/inbox/inserted', { agent: ag, message: msg })
+  }
 
   const agents = {
-    get(id) { return id === sessionAgent.id ? sessionAgent : undefined },
+    get(id) {
+      if (id === sessionAgent.id) return sessionAgent
+      if (id === agent2.id) return agent2
+      return undefined
+    },
   }
 
   const shell = {
@@ -112,7 +149,7 @@ function makeHarness() {
   }
 
   return {
-    fire, insert, intervals, agent, agents, shell, notifyRuns,
+    fire, insert, insertFor, intervals, agent, agent2, agents, shell, notifyRuns,
     rpc,
     getState: () => rpc('get-state', {}),
     // Force a deterministic valley: empty peak windows (23:59->23:59) are
@@ -642,6 +679,30 @@ console.log('== smoke-host: re-inserted dispatched copy (source normalized) afte
   h.insert({ id: dispatched.id, role: 'user', content: [{ type: 'text', text: '任务一' }], source: { kind: 'user' } })
   s = await h.getState()
   ok(s.tasks.length === 0, 're-inserted dispatched copy (normalized source) is NOT re-queued')
+}
+
+console.log('== smoke-host: per-session queues are independent (multi-workspace) ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-x', { xMinutes: 7 })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley() // sid-1: always valley, x=0
+  await h.rpc('set-session', { sessionId: 'sid-2' })
+  let s2 = await h.rpc('get-state', { sessionId: 'sid-2' })
+  ok(s2 && s2.enabled === false && s2.tasks.length === 0 && s2.peakWindows.length === 2, 'session-2 starts with its OWN defaults (off) — independent of session-1')
+  let s1 = await h.rpc('get-state', { sessionId: 'sid-1' })
+  ok(s1 && s1.xMinutes === 0 && s1.enabled === true && s1.tasks.length === 0, 'session-1 config untouched by session-2 registration')
+  // deterministic valley for session-2 as well
+  await h.rpc('set-peak-windows', { windows: [], sessionId: 'sid-2' })
+  await h.rpc('set-x', { xMinutes: 0, sessionId: 'sid-2' })
+  await h.rpc('set-enabled', { enabled: true, sessionId: 'sid-2' })
+  const m2 = h.userMessage('m2', '会话二任务')
+  h.insertFor(h.agent2, m2)
+  s2 = await h.rpc('get-state', { sessionId: 'sid-2' })
+  ok(s2.tasks.length === 1 && s2.inflightTaskId !== null, 'session-2 input queued + dispatched in its own queue')
+  s1 = await h.rpc('get-state', { sessionId: 'sid-1' })
+  ok(s1.tasks.length === 0 && s1.inflightTaskId === null, 'session-1 queue stays empty (no cross-talk between sessions)')
 }
 
 console.log('== smoke-host: force-settle last-resort cleanup ==')

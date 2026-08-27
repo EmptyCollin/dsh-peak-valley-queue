@@ -1,8 +1,13 @@
 return {
   inject: ['timer'],
   apply(ctx) {
-function createClientCore(ctx, call) {
+function createClientCore(ctx, hostCall) {
   try {
+  const call = (method, args) => {
+    const a = args || {}
+    if (a.sessionId !== undefined) return hostCall(method, a)
+    return hostCall(method, { ...a, sessionId: registeredSession || undefined })
+  }
   const slots = ctx.get('slots')
   if (slots === undefined) return
   const layout = ctx.get('layout')
@@ -113,7 +118,7 @@ function createClientCore(ctx, call) {
   let prevPaused = false
   let lastPauseNotifyAt = 0
   function notifyCheck() {
-    const s = shared.current
+    const s = stateFor(registeredSession)
     if (!s) return
     if (!s.paused) { prevPaused = false; return }
     const first = !prevPaused
@@ -126,7 +131,7 @@ function createClientCore(ctx, call) {
   }
   let lastForceAt = 0
   function stuckCheck() {
-    const s = shared.current
+    const s = stateFor(registeredSession)
     if (!s || !s.inflightTaskId || !s.inflightSince) return
     if (s.agentStatus === 'idle' && Date.now() - s.inflightSince > 10 * 1000) {
       if (Date.now() - lastForceAt < 30 * 1000) return
@@ -134,7 +139,7 @@ function createClientCore(ctx, call) {
       console.log('[pvq] client force-settle stuck inflight ' + s.inflightTaskId)
       call('force-settle', { id: s.inflightTaskId }).then((r) => {
         if (r && r.settled) showForceNotice('已自动清理：代理已空闲但完成信号未到')
-        refresh()
+        refresh(registeredSession)
       }).catch(() => {})
     }
   }
@@ -150,24 +155,30 @@ function createClientCore(ctx, call) {
       clear()
     }
   }
-  const shared = { current: null }
+  const states = new Map() // sessionId -> latest state snapshot
+  const knownSessions = new Set()
   const subs = new Set()
   const notify = () => { for (const fn of subs) fn() }
   const subscribe = (fn) => { subs.add(fn); return () => subs.delete(fn) }
-  async function refresh() {
+  function stateFor(sid) {
+    return sid ? states.get(sid) : null
+  }
+  async function refresh(sid) {
     try {
-      const s = await call('get-state', {})
+      const target = sid || registeredSession
+      const s = await call('get-state', target ? { sessionId: target } : {})
       if (s && typeof s === 'object') {
-        shared.current = s
+        states.set(s.sessionId || target || 'default', s)
         notify()
       }
     } catch (e) { /* host not ready yet */ }
   }
   let registeredSession = null
   function ensureSession(sessionId) {
-    if (!sessionId || registeredSession === sessionId) return
+    if (!sessionId) return
     registeredSession = sessionId
-    call('set-session', { sessionId }).then(() => refresh()).catch(() => {})
+    knownSessions.add(sessionId)
+    call('set-session', { sessionId }).then(() => refresh(sessionId)).catch(() => {})
   }
   const openPanel = () => {
     if (panel && panel.kind === 'tab') {
@@ -183,9 +194,9 @@ function createClientCore(ctx, call) {
       setUi({ floatVisible: false })
     }
   }
-  const setEnabled = (enabled) => {
-    call('set-enabled', { enabled }).then(() => {
-      refresh()
+  const setEnabled = (enabled, sid) => {
+    call('set-enabled', { enabled, sessionId: sid || registeredSession || undefined }).then(() => {
+      refresh(sid || registeredSession)
       if (enabled) openPanel()
       else closePanel()
     }).catch(() => {})
@@ -245,7 +256,8 @@ function createClientCore(ctx, call) {
         try { if (tabDisposer) tabDisposer() } catch (e) {}
       },
     }
-    if (shared.current && shared.current.enabled) {
+    const st = stateFor(registeredSession)
+    if (st && st.enabled) {
       try { sb.openTab({ type: 'pvq-queue', title: '峰谷排队' }) } catch (e) {}
     }
   }
@@ -261,9 +273,9 @@ function createClientCore(ctx, call) {
     if (sb) setupTabMode(sb)
     else setupFloatMode()
   }
-  function useShared() {
-    const [s, setS] = React.useState(shared.current)
-    React.useEffect(() => subscribe(() => setS(shared.current)), [])
+  function useSessionState(sid) {
+    const [s, setS] = React.useState(sid ? states.get(sid) : null)
+    React.useEffect(() => subscribe(() => setS(sid ? states.get(sid) : null)), [sid])
     return s
   }
   function fmtDur(secs) {
@@ -278,16 +290,14 @@ function createClientCore(ctx, call) {
     return s + '秒'
   }
   function SwitchButton(props) {
-    const s = useShared()
+    const s = useSessionState(props.sessionId)
     React.useEffect(() => { ensureSession(props.sessionId) }, [props.sessionId])
-    const owner = s && s.ownerSessionId
-    if (owner && props.sessionId && owner !== props.sessionId) return null
     const enabled = !!(s && s.enabled)
     const count = s && s.tasks ? s.tasks.length : 0
     return React.createElement('button', {
       className: 'pvq-toggle' + (enabled ? ' on' : ''),
       title: '峰谷任务排队：' + (enabled ? '已开启（新消息进入队列，谷段自动发送）' : '已关闭（消息直接发送）') + (count > 0 ? '｜队列 ' + count + ' 项，侧栏页签查看' : '｜侧栏页签查看队列与配置'),
-      onClick: () => setEnabled(!enabled),
+      onClick: () => setEnabled(!enabled, props.sessionId),
     },
       React.createElement('span', { className: 'pvq-dot' }),
       React.createElement('span', { className: 'pvq-toggle-label' }, '峰谷排队'),
@@ -364,8 +374,8 @@ function createClientCore(ctx, call) {
       ),
     )
   }
-  function ConfigSection() {
-    const s = useShared()
+  function ConfigSection(props) {
+    const s = useSessionState(props.sid)
     const [loaded, setLoaded] = React.useState(false)
     const [wins, setWins] = React.useState([{ start: '09:00', end: '12:00' }, { start: '14:00', end: '18:00' }])
     const [daily, setDaily] = React.useState(false)
@@ -508,7 +518,8 @@ function createClientCore(ctx, call) {
     )
   }
   function PvqPanel(props) {
-    const s = useShared()
+    const sid = props.sessionId || registeredSession
+    const s = useSessionState(sid)
     const u = useUi()
     React.useEffect(() => { ensureSession(props.sessionId) }, [props.sessionId])
     const [showConfig, setShowConfig] = React.useState(true)
@@ -518,8 +529,6 @@ function createClientCore(ctx, call) {
     const [order, setOrder] = React.useState(null) // live task-id array while dragging
     const [dragId, setDragId] = React.useState(null)
     const st = s || {}
-    const owner = st.ownerSessionId
-    if (owner && props.sessionId && owner !== props.sessionId) return null
     const tasks = Array.isArray(st.tasks) ? st.tasks : []
     const displayTasks = Array.isArray(order)
       ? order.map((id) => tasks.find((t) => t.id === id)).filter((t) => !!t)
@@ -657,7 +666,7 @@ function createClientCore(ctx, call) {
       status,
       notice,
       configHeader,
-      showConfig ? React.createElement(ConfigSection, null) : null,
+      showConfig ? React.createElement(ConfigSection, { sid }) : null,
       queueHeader,
       addRow,
       banner,
@@ -677,7 +686,7 @@ function createClientCore(ctx, call) {
     return React.createElement(PvqPanel, { sessionId })
   }
   function FloatingSidebar() {
-    const s = useShared()
+    const s = useSessionState(registeredSession)
     const u = useUi()
     if (!s || !s.enabled || !u.floatVisible) return null
     return React.createElement('div', { className: 'pvq-float' },
@@ -693,12 +702,12 @@ function createClientCore(ctx, call) {
   updatePanelMode()
   safeSlot('conversation.input.left', { name: 'conversation.input.left', id: 'pvq-toggle', order: 0 }, (props) => React.createElement(SwitchButton, props))
   ctx.interval(async () => {
-    await refresh()
+    for (const sid of knownSessions) await refresh(sid)
     updatePanelMode()
     notifyCheck()
     stuckCheck()
   }, 1000)
-  refresh()
+  refresh(registeredSession)
   } catch (e) {
     console.error('[pvq] client core apply failed:', e)
   }
