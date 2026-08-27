@@ -16,7 +16,7 @@ A DeepSeek Harness plugin (Host + Client halves): the Host intercepts input into
 - **精确完成判定（4 态）**：按轮次生命周期区分 `已完成后移除 / 被打断（取消、输出截断）/ 失败 / 阻塞`；多信号冗余（turn/end + 空闲 + watchdog + 客户端轮询），任一事件漏发都不会卡住队列。
 - **失败暂停 + 恢复**：失败 / 打断 / 阻塞时队列暂停并提醒（浏览器系统通知 + 可选自定义命令，每 30 分钟重复）；点「继续任务」清暂停并按序重排；暂停期间新输入照常入队，绝不静默丢弃。
 - **严格完成校验（可选）**：派发时注入完成约定，要求回复末尾输出 `__TASK_DONE__`；未检测到则视为未完成。
-- **本地持久化**：队列与配置写入 `<workspaceRoot>/.dsh/peak-valley-queue/<sessionId>.json`，会话归属锁定 `owner.json`。
+- **本地持久化**：队列与配置写入 DSH 数据目录 `~/.dsh/peak-valley-queue/`（`$DSH_HOME` 优先），**绝不写入用户工作区文件**（Web 工作区根目录常是桌面）；会话归属锁定 `owner.json`。
 
 ## 使用场景 / Use cases
 
