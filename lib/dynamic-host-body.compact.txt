@@ -356,38 +356,40 @@ function createHostCore(ctx, io) {
     if (!task) return
     dispatchTask(task)
   }
+  const diag = { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0 }
   let lastAgentStatus = null
-  let idleSettleTimer = null
+  let settleTimer = null
   const IDLE_GRACE_MS = 15000
   const IDLE_SETTLE_MS = 1200
-  function cancelIdleSettle() {
-    if (idleSettleTimer === null) return
-    const t = idleSettleTimer
-    idleSettleTimer = null
+  function cancelSettleTimer() {
+    if (settleTimer === null) return
+    const t = settleTimer
+    settleTimer = null
     try {
       if (typeof t === 'function') t()
       else if (typeof clearTimeout === 'function') clearTimeout(t)
     } catch (e) {}
   }
-  function settleFromIdle() {
-    idleSettleTimer = null
+  function settleFromTimer(source) {
+    settleTimer = null
     if (!inflight) return
-    if (lastAgentStatus !== 'idle') return // a new turn started meanwhile
-    settleInflight(inflight.turn === null ? 'blocked' : null, null, 'idle')
+    if (source === 'idle' && lastAgentStatus !== 'idle') return // a new turn started meanwhile
+    settleInflight(inflight.turn === null ? 'blocked' : null, null, source)
   }
-  function scheduleIdleSettle() {
-    cancelIdleSettle()
+  function scheduleSettle(source) {
+    cancelSettleTimer()
+    const fn = () => settleFromTimer(source)
     const timerSvc = ctx.get('timer')
     if (timerSvc && typeof timerSvc.timeout === 'function') {
-      try { idleSettleTimer = timerSvc.timeout(settleFromIdle, IDLE_SETTLE_MS) } catch (e) { idleSettleTimer = null }
+      try { settleTimer = timerSvc.timeout(fn, IDLE_SETTLE_MS) } catch (e) { settleTimer = null }
     }
-    if (idleSettleTimer === null && typeof setTimeout === 'function') {
-      idleSettleTimer = setTimeout(settleFromIdle, IDLE_SETTLE_MS)
+    if (settleTimer === null && typeof setTimeout === 'function') {
+      settleTimer = setTimeout(fn, IDLE_SETTLE_MS)
     }
   }
   function settleInflight(reasonKind, reasonObj, source) {
     if (!inflight) return
-    cancelIdleSettle()
+    cancelSettleTimer()
     const current = inflight
     inflight = null
     state.inflightTaskId = null
@@ -425,6 +427,8 @@ function createHostCore(ctx, io) {
     }
     const since = Date.now() - (inflight.dispatchedAt || 0)
     if (since < IDLE_GRACE_MS) return
+    diag.watchdogTicks++
+    console.log('[pvq] watchdog: status=' + agent.status + ' last=' + lastAgentStatus + ' since=' + since + 'ms turn=' + inflight.turn + ' (task ' + inflight.taskId + ')')
     if (agent.status === 'idle' || lastAgentStatus === 'idle') {
       settleInflight(inflight.turn === null ? 'blocked' : null, null, 'watchdog')
     }
@@ -466,15 +470,26 @@ function createHostCore(ctx, io) {
     const [payload] = evArgs(args)
     if (!payload || !payload.agent || typeof payload.status !== 'string') return
     if (payload.agent.id !== sessionId) return
+    diag.statusEvents++
     lastAgentStatus = payload.status
     if (payload.status === 'running') {
-      cancelIdleSettle()
+      cancelSettleTimer()
       return
     }
     if (payload.status === 'idle' && inflight) {
       const since = Date.now() - (inflight.dispatchedAt || 0)
       if (inflight.turn === null && since < IDLE_GRACE_MS) return
-      scheduleIdleSettle()
+      scheduleSettle('idle')
+    }
+  })
+  ctx.on('agent/turn-stopping', (...args) => {
+    const [payload] = evArgs(args)
+    if (!inflight || !payload || !payload.agent) return
+    if (payload.agent.id !== inflight.agentId) return
+    diag.turnStopping++
+    if (payload.turn === inflight.turn) {
+      console.log('[pvq] turn-stopping turn=' + payload.turn + ' (task ' + inflight.taskId + ')')
+      scheduleSettle('turn-stopping')
     }
   })
   ctx.on('session/event', (...args) => {
@@ -489,6 +504,7 @@ function createHostCore(ctx, io) {
     }
     if (!inflight) return
     if (event.type === 'turn/end') {
+      diag.turnEndEvents++
       console.log('[pvq] turn/end turn=' + event.data.turn + ' inflight.turn=' + inflight.turn + ' reason=' + (event.data.reason && event.data.reason.kind))
       if (event.data.turn === inflight.turn) {
         const reason = event.data.reason
@@ -555,6 +571,7 @@ function createHostCore(ctx, io) {
       inflightTask: inflight ? { id: inflight.taskId, text: inflight.task.text } : null,
       agentFound: !!agent,
       agentStatus: agent ? agent.status : null,
+      diag: { statusEvents: diag.statusEvents, turnEndEvents: diag.turnEndEvents, turnStopping: diag.turnStopping, watchdogTicks: diag.watchdogTicks },
       tasks: state.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null })),
       period: {
         inValley: info.inValley,

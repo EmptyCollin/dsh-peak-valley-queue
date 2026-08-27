@@ -119,6 +119,7 @@ function makeHarness() {
     userMessage: (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user', rpcId: undefined } }),
     claim: (msg, turn) => fire('agent/inbox/claimed', { agent, message: msg, turn }),
     status: (st) => fire('agent/status', { agent, status: st }),
+    turnStopping: (turn) => fire('agent/turn-stopping', { agent, turn }),
     endTurn: (turn, reasonKind, reasonObj) => fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'turn/end', data: { turn, reason: { kind: reasonKind, ...(reasonObj || {}) } } }),
     agentError: (turn) => fire('agent/error', { agent, turn }),
   }
@@ -405,6 +406,26 @@ console.log('== smoke-host: unclaimed task + idle beyond grace -> blocked interr
   Date.now = realNow
   const s = await h.getState()
   ok(s.paused === true && s.pausedReason === 'task-blocked' && s.tasks.length === 1 && s.tasks[0].status === 'interrupted', 'unclaimed task idle beyond grace -> blocked interrupt + pause')
+}
+
+console.log('== smoke-host: completion via agent/turn-stopping (no turn/end, no idle) ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // immediate dispatch
+  h.claim(h.agent.inbox.items[0], 21)
+  h.turnStopping(21) // turn closes — but NO turn/end and NO status event arrive
+  await new Promise((r) => setTimeout(r, 1500))
+  let s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'turn-stopping settles the completed task without turn/end or idle')
+  ok(s.diag && s.diag.turnStopping >= 1, 'get-state reports turn-stopping diagnostics')
+  // next task still auto-dispatches after the settle
+  await h.rpc('add-task', { text: '任务二' })
+  s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'running', 'next task dispatched after turn-stopping settle')
 }
 
 console.log('== smoke-host: switch off -> input passes through ==')
