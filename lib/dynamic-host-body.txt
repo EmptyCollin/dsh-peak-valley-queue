@@ -362,6 +362,7 @@ function createHostCore(ctx, io) {
       agentId: agent.id,
       turn: null,
       errorSeen: false,
+      sawReply: false,
       markerOk: !state.strictMode,
       markerNeedMore: false,
       task,
@@ -462,15 +463,14 @@ function createHostCore(ctx, io) {
     inflight = null
     state.inflightTaskId = null
     const task = current.task
-    // Only a REAL turn/end reason 'error' fails the task. The errorSeen flag
-    // is NOT a reliable failure signal in this runner: agent/error events are
-    // delivered even when session/event (turn/end) is not, and with
-    // inflight.turn unclaimed they can leak in from unrelated turns — using
-    // it here misjudged completed tasks as failed and re-paused the queue.
-    if (reasonKind === 'error') {
+    // Fail only when the turn errored AND produced NO assistant reply — a
+    // reply IS the completed output, and this runner delivers turn/end 'error'
+    // for turns that answered fine (or errors after the answer), which must
+    // not fail the task and re-pause the queue.
+    if (reasonKind === 'error' && !current.sawReply) {
       const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
       failTask(task, detail, current.index)
-      console.log('[pvq] settle ' + task.id + ' FAIL (source=' + (source || 'turn/end') + ')')
+      console.log('[pvq] settle ' + task.id + ' FAIL (source=' + (source || 'turn/end') + ', sawReply=' + current.sawReply + ')')
       return
     }
     if (reasonKind === 'aborted' || reasonKind === 'max-tokens' || reasonKind === 'blocked' || (state.strictMode && !current.markerOk)) {
@@ -612,10 +612,14 @@ function createHostCore(ctx, io) {
         const reason = event.data.reason
         settleInflight(reason && reason.kind, reason)
       }
-    } else if (event.type === 'assistant/message' && state.strictMode && event.data.turn === inflight.turn && inflight.turn !== null) {
-      const text = extractText(event.data.message)
-      if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true
-      if (text.indexOf('__TASK_NEED_MORE__') >= 0) inflight.markerNeedMore = true
+    } else if (event.type === 'assistant/message' && event.data.turn === inflight.turn && inflight.turn !== null) {
+      // The turn produced an assistant reply: that is the completed output.
+      inflight.sawReply = true
+      if (state.strictMode) {
+        const text = extractText(event.data.message)
+        if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true
+        if (text.indexOf('__TASK_NEED_MORE__') >= 0) inflight.markerNeedMore = true
+      }
     }
   })
   ctx.on('agent/error', (...args) => {
