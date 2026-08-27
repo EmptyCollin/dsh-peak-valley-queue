@@ -394,7 +394,7 @@ function createHostCore(ctx, io) {
     inflight = null
     state.inflightTaskId = null
     const task = current.task
-    if (reasonKind === 'error' || (reasonKind == null && current.errorSeen)) {
+    if (reasonKind === 'error') {
       const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
       failTask(task, detail, current.index)
       console.log('[pvq] settle ' + task.id + ' FAIL (source=' + (source || 'turn/end') + ')')

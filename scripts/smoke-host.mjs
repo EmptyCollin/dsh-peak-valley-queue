@@ -448,6 +448,23 @@ console.log('== smoke-host: completion via agent/turn-stopping (no turn/end, no 
   ok(s.tasks.length === 1 && s.tasks[0].status === 'running', 'next task dispatched after turn-stopping settle')
 }
 
+console.log('== smoke-host: agent/error leak does NOT fail an idle-completed task ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // immediate dispatch
+  h.claim(h.agent.inbox.items[0], 31)
+  // a stray agent/error arrives (turn/end never delivers in this runner)
+  h.agentError(31)
+  h.status('idle')
+  await new Promise((r) => setTimeout(r, 1500))
+  const s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'stray agent/error does not flip the idle-completed task to failed (no pause)')
+}
+
 console.log('== smoke-host: force-settle last-resort cleanup ==')
 {
   const h = makeHarness()

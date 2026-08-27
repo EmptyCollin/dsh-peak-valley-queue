@@ -462,7 +462,12 @@ function createHostCore(ctx, io) {
     inflight = null
     state.inflightTaskId = null
     const task = current.task
-    if (reasonKind === 'error' || (reasonKind == null && current.errorSeen)) {
+    // Only a REAL turn/end reason 'error' fails the task. The errorSeen flag
+    // is NOT a reliable failure signal in this runner: agent/error events are
+    // delivered even when session/event (turn/end) is not, and with
+    // inflight.turn unclaimed they can leak in from unrelated turns — using
+    // it here misjudged completed tasks as failed and re-paused the queue.
+    if (reasonKind === 'error') {
       const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
       failTask(task, detail, current.index)
       console.log('[pvq] settle ' + task.id + ' FAIL (source=' + (source || 'turn/end') + ')')
