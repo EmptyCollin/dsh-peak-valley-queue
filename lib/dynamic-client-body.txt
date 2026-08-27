@@ -89,11 +89,7 @@ function createClientCore(ctx, call) {
 .pvq-add{align-self:flex-start;border:1px dashed var(--dsw-alias-border-l2,#999);background:transparent;color:var(--dsw-alias-label-secondary,#888);border-radius:6px;padding:2px 10px;font-size:12px;cursor:pointer}
 .pvq-add:hover{border-color:var(--dsw-alias-brand-primary,#5b8cff);color:var(--dsw-alias-brand-primary,#5b8cff)}
 .pvq-sub{display:flex;flex-direction:column;gap:3px}
-.pvq-sub-name{font-size:11px;color:var(--dsw-alias-label-secondary,#888);line-height:1.4}
-.pvq-config input[type=url]{width:100%;border:1px solid var(--dsw-alias-border-l1,#bbb);border-radius:6px;background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#222);padding:3px 6px;font:inherit;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
-.pvq-perm{border:1px solid var(--dsw-alias-border-l1,#bbb);background:transparent;color:var(--dsw-alias-label-secondary,#888);border-radius:999px;padding:0 8px;font-size:11px;cursor:pointer;flex:none;line-height:1.6}
-.pvq-perm.granted{color:var(--dsw-alias-state-success-primary,#2ecc71);border-color:var(--dsw-alias-state-success-primary,#2ecc71);cursor:default}
-.pvq-perm.denied{color:var(--dsw-alias-state-error-primary,#e5484d);border-color:var(--dsw-alias-state-error-primary,#e5484d)}`
+.pvq-sub-name{font-size:11px;color:var(--dsw-alias-label-secondary,#888);line-height:1.4}`
   function ensureCss() {
     if (typeof document === 'undefined') return
     const selector = 'style[data-plugin-css="dsh-peak-valley-queue"]'
@@ -105,45 +101,13 @@ function createClientCore(ctx, call) {
   }
   ensureCss()
 
-  // ---------- pause notification (degraded chain, client tier) ----------
-  // Tier 0 (this): browser system notification + tab-title flash + beep.
-  // Zero permission except one Notification grant; fires on every pause and
-  // repeats every 30 min while still paused. Never blocks anything.
+  // ---------- pause notification (client side) ----------
+  // Browser system notification on every pause (one-time permission grant),
+  // repeated every 30 min while still paused. Never blocks anything.
   const PAUSE_REASONS = {
     'task-failed': '任务执行失败',
     'task-interrupted': '任务被打断',
     'task-blocked': '任务阻塞超时',
-  }
-  let normalTitle = ''
-  let titleTimer = null
-  function flashTitle(prefix) {
-    if (typeof document === 'undefined') return
-    try {
-      if (!normalTitle) normalTitle = document.title
-      document.title = '⚠ ' + prefix + ' | ' + normalTitle
-      clearTimeout(titleTimer)
-      titleTimer = setTimeout(() => { document.title = normalTitle }, 20000)
-    } catch (e) {}
-  }
-  let audioCtx = null
-  function beep() {
-    try {
-      const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)
-      if (!AC) return
-      if (!audioCtx) audioCtx = new AC()
-      const t = audioCtx.currentTime
-      const o = audioCtx.createOscillator()
-      const g = audioCtx.createGain()
-      o.connect(g)
-      g.connect(audioCtx.destination)
-      o.frequency.value = 880
-      g.gain.setValueAtTime(0.001, t)
-      g.gain.exponentialRampToValueAtTime(0.12, t + 0.02)
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.45)
-      o.start(t)
-      o.stop(t + 0.5)
-      o.onended = () => { try { o.disconnect(); g.disconnect() } catch (e) {} }
-    } catch (e) {}
   }
   function fireNotify(s) {
     if (!s || !s.notifyEnabled) return
@@ -152,10 +116,6 @@ function createClientCore(ctx, call) {
     const body = '队列 ' + (Array.isArray(s.tasks) ? s.tasks.length : 0) + ' 项任务在等待。到侧栏「峰谷排队」点「继续任务」恢复。'
     if (s.notifyBrowser !== false && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
       try { new Notification(title, { body, tag: 'pvq-pause' }) } catch (e) {}
-    }
-    if (s.notifyFlash !== false) {
-      flashTitle(text)
-      beep()
     }
   }
   let prevPaused = false
@@ -171,20 +131,6 @@ function createClientCore(ctx, call) {
       fireNotify(s)
     }
     prevPaused = true
-  }
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    const onFocus = () => {
-      try {
-        if (normalTitle) document.title = normalTitle
-        clearTimeout(titleTimer)
-      } catch (e) {}
-    }
-    window.addEventListener('focus', onFocus)
-    try {
-      ctx.effect(() => () => {
-        try { window.removeEventListener('focus', onFocus) } catch (e) {}
-      })
-    } catch (e) {}
   }
 
   // ---------- shared store ----------
@@ -230,17 +176,13 @@ function createClientCore(ctx, call) {
   // Safe slot registration: a throwing register/inject must NEVER fail the
   // plugin's apply() — a static loader entry that throws at apply time takes
   // the whole plugin-set down with it ("failed to apply loader entry").
-  // Returns the injection disposer (used to swap the dock fallback for the tab).
+  // Returns the injection disposer; the inject callback MUST return the
+  // register() disposer, otherwise disposing the injection only cancels the
+  // wait and the dock fallback survives migration as a ghost panel.
   function safeSlot(name, opts, render) {
     if (!slots) return null
     try {
-      return slots.inject(name, () => {
-        try {
-          slots.register(opts, render)
-        } catch (e) {
-          console.error('[pvq] slot ' + name + ' register failed:', e)
-        }
-      })
+      return slots.inject(name, () => slots.register(opts, render))
     } catch (e) {
       console.error('[pvq] slot ' + name + ' inject failed:', e)
       return null
@@ -405,10 +347,7 @@ function createClientCore(ctx, call) {
     const [strict, setStrict] = React.useState(false)
     const [notify, setNotify] = React.useState(true)
     const [cmd, setCmd] = React.useState('')
-    const [webhook, setWebhook] = React.useState('')
     const [notifyBrowser, setNotifyBrowser] = React.useState(true)
-    const [notifyFlash, setNotifyFlash] = React.useState(true)
-    const [perm, setPerm] = React.useState(typeof Notification !== 'undefined' ? Notification.permission : 'unsupported')
     React.useEffect(() => {
       if (loaded || !s) return
       setLoaded(true)
@@ -422,11 +361,9 @@ function createClientCore(ctx, call) {
       setStrict(!!s.strictMode)
       setNotify(s.notifyEnabled !== false)
       setCmd(s.notifyCommand || '')
-      setWebhook(s.notifyWebhook || '')
       setNotifyBrowser(s.notifyBrowser !== false)
-      setNotifyFlash(s.notifyFlash !== false)
     }, [s, loaded])
-    const commitNotify = () => call('set-notify', { enabled: notify, command: cmd, webhook, browser: notifyBrowser, flash: notifyFlash }).then(refresh).catch(() => {})
+    const commitNotify = () => call('set-notify', { enabled: notify, command: cmd, browser: notifyBrowser }).then(refresh).catch(() => {})
     const commitWindows = (next) => {
       const valid = next.every(w => /^\d{2}:\d{2}$/.test(w.start) && /^\d{2}:\d{2}$/.test(w.end))
       if (!valid) return
@@ -448,34 +385,10 @@ function createClientCore(ctx, call) {
       setWins(next)
       commitWindows(next)
     }
-    const testNotify = () => {
-      const fire = () => {
-        if (notifyBrowser && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-          try { new Notification('峰谷排队 · 测试通知', { body: '通知链路正常（浏览器系统通知）', tag: 'pvq-test' }) } catch (e) {}
-        }
-        if (notifyFlash) { flashTitle('测试'); beep() }
-        call('test-notify', {}).catch(() => {})
-      }
-      if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-        Notification.requestPermission().then((p) => { setPerm(p); fire() })
-      } else {
-        fire()
-      }
-    }
     const field = (name, control) => React.createElement('div', { className: 'pvq-field' },
       React.createElement('span', { className: 'pvq-name' }, name),
       React.createElement('span', { className: 'pvq-value' }, control),
     )
-    const permLabel = perm === 'granted' ? '已授权' : (perm === 'denied' ? '已拒绝 · 点此重试' : (perm === 'unsupported' ? '浏览器不支持' : '点此授权'))
-    const permBtn = React.createElement('button', {
-      className: 'pvq-perm' + (perm === 'granted' ? ' granted' : (perm === 'denied' ? ' denied' : '')),
-      title: '浏览器系统通知权限（需在授权弹窗中允许）',
-      onClick: () => {
-        if (typeof Notification !== 'undefined' && typeof Notification.requestPermission === 'function') {
-          Notification.requestPermission().then((p) => setPerm(p)).catch(() => {})
-        }
-      },
-    }, permLabel)
     return React.createElement('div', { className: 'pvq-config' },
       React.createElement('div', { className: 'pvq-hint' }, '峰段时段（可增删；默认 DeepSeek 官方规则：北京时间工作日 09:00–12:00、14:00–18:00）'),
       wins.map((w, i) => React.createElement('div', { className: 'pvq-window-row', key: i },
@@ -522,25 +435,18 @@ function createClientCore(ctx, call) {
         type: 'checkbox', checked: notify,
         onChange: (e) => { const v = e.target.checked; setNotify(v); commitNotify() },
       })),
-      field('浏览器系统通知', React.createElement('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
-        React.createElement('input', {
-          type: 'checkbox', checked: notifyBrowser,
-          onChange: (e) => { setNotifyBrowser(e.target.checked); commitNotify() },
-        }),
-        permBtn,
-      )),
-      field('标签页标题闪烁 + 提示音', React.createElement('input', {
-        type: 'checkbox', checked: notifyFlash,
-        onChange: (e) => { setNotifyFlash(e.target.checked); commitNotify() },
+      field('浏览器系统通知', React.createElement('input', {
+        type: 'checkbox', checked: notifyBrowser,
+        onChange: (e) => {
+          const v = e.target.checked
+          setNotifyBrowser(v)
+          commitNotify()
+          // Permission must be requested from a user gesture; do it once here.
+          if (v && typeof Notification !== 'undefined' && Notification.permission === 'default' && typeof Notification.requestPermission === 'function') {
+            Notification.requestPermission().catch(() => {})
+          }
+        },
       })),
-      React.createElement('div', { className: 'pvq-sub' },
-        React.createElement('span', { className: 'pvq-sub-name' }, '手机推送 Webhook（可选）：暂停时宿主直接 POST 到该地址，ntfy / Bark / Server酱 均可用'),
-        React.createElement('input', {
-          type: 'url', value: webhook, placeholder: 'https://ntfy.sh/你的主题',
-          onChange: (e) => setWebhook(e.target.value),
-          onBlur: commitNotify,
-        }),
-      ),
       React.createElement('div', { className: 'pvq-sub' },
         React.createElement('span', { className: 'pvq-sub-name' }, '高级：自定义命令（沙箱内执行，受限操作可能失败或触发授权确认；仅本机动作，非必需）'),
         React.createElement('textarea', {
@@ -549,8 +455,7 @@ function createClientCore(ctx, call) {
           onBlur: commitNotify,
         }),
       ),
-      field('测试通知', React.createElement('button', { className: 'pvq-btn', onClick: testNotify }, '发送测试')),
-      React.createElement('div', { className: 'pvq-hint' }, '通知链路逐级降级、全部静默失败，绝不阻塞队列：浏览器通知零权限（仅需授权一次）；Webhook 直连手机推送（ntfy 无需注册）；命令仅作高级手段。暂停后每 30 分钟重复提醒，直到「继续任务」。'),
+      React.createElement('div', { className: 'pvq-hint' }, '队列暂停（失败/打断/阻塞）时发送浏览器系统通知，之后每 30 分钟重复提醒，直到「继续任务」。浏览器通知仅需授权一次（勾选时自动请求）；命令失败只记日志、不影响队列。'),
     )
   }
 
