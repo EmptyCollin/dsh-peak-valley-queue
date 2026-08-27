@@ -195,13 +195,32 @@ function createClientCore(ctx, call) {
     }
   }
 
-  // ---------- panel root: sidebar discovery + self-built fallback ----------
-  // The queue panel needs a root panel to live in. Prefer any sidebar service
-  // (better-sidebar etc.) that can host a tab; when several are available pick
-  // the first one. When NONE is available, build a minimal floating sidebar
-  // ourselves on shell.overlay. Candidates are re-probed every second so load
-  // order never matters. Default state: queue OFF -> no panel is opened at all.
-  const SIDEBAR_CANDIDATES = ['betterSidebar']
+  // ---------- panel root: capability-based host discovery + self-built fallback ----------
+  // The queue panel needs a root panel. We NEVER depend on any specific plugin:
+  //   - a host is accepted purely by CAPABILITY SHAPE (the tab-host control
+  //     surface: registerTab/openTab/closeTab), never by what its name means;
+  //   - SIDEBAR_HOST_KEYS is an EXTENSION REGISTRY of known sidebar-service
+  //     lookup keys. Cordis exposes NO service enumeration (verified against
+  //     its source: ctx/registry/reflect all read by name), so a key is needed
+  //     to reach a service at all — the shape check, not the name, qualifies a
+  //     host, and supporting a future sidebar plugin is a one-line registry
+  //     entry (or nothing, if it declares a mountable panel slot);
+  //   - when NO host exists (betterSidebar not installed etc.), we build a
+  //     minimal floating sidebar ourselves on shell.overlay — a LIST-kind slot
+  //     at root scope, the correct control type and depth for a frame surface.
+  // Hosts are re-probed every second so load order never matters. Default
+  // state: queue OFF -> no panel is opened at all.
+  const SIDEBAR_HOST_KEYS = ['betterSidebar']
+  function hasTabHostShape(svc) {
+    return !!svc && typeof svc.registerTab === 'function' && typeof svc.openTab === 'function' && typeof svc.closeTab === 'function'
+  }
+  function findSidebar() {
+    for (const key of SIDEBAR_HOST_KEYS) {
+      const svc = ctx.get(key)
+      if (hasTabHostShape(svc)) return svc
+    }
+    return null
+  }
   const ui = { floatVisible: true }
   const setUi = (patch) => { Object.assign(ui, patch); notify() }
   function useUi() {
@@ -211,13 +230,6 @@ function createClientCore(ctx, call) {
   }
   let panel = null // { kind: 'tab', sb, dispose } | { kind: 'float', dispose }
 
-  function findSidebar() {
-    for (const key of SIDEBAR_CANDIDATES) {
-      const svc = ctx.get(key)
-      if (svc && typeof svc.registerTab === 'function' && typeof svc.openTab === 'function' && typeof svc.closeTab === 'function') return svc
-    }
-    return null
-  }
   function teardownPanel() {
     if (panel) {
       try { if (panel.dispose) panel.dispose() } catch (e) {}
@@ -230,7 +242,10 @@ function createClientCore(ctx, call) {
       tabDisposer = sb.registerTab({
         id: 'pvq-queue',
         title: '峰谷排队',
+        // Explicit control type: a single-instance tab, deduped by id, so
+        // repeated openTab focuses the existing tab in any host.
         single: true,
+        dedupeKey: () => 'pvq-queue',
         component: (tabProps) => React.createElement(QueueTab, tabProps),
       })
     } catch (e) {
