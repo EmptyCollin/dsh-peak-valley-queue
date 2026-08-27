@@ -481,6 +481,62 @@ console.log('== smoke-host: turn/end error AFTER a reply -> completed (not faile
   ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'turn/end error with a reply -> task REMOVED as completed (no fail, no pause)')
 }
 
+console.log('== smoke-host: reply arrives BEFORE claimed delivers the turn -> turn adopted, error end is completed ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // immediate dispatch; NO claim -> inflight.turn stays null
+  // the turn answers; claimed never fired, but the assistant/message carries the turn
+  h.fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'assistant/message', data: { turn: 42, step: 1, message: { content: [{ type: 'text', text: '收到测试2' }] } } })
+  h.endTurn(42, 'error', { error: { message: 'post-reply hiccup' } })
+  const s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'reply with adopted turn -> REMOVED as completed (no fail)')
+}
+
+console.log('== smoke-host: no turn info on any event -> reply still completes ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // no claim
+  h.fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'assistant/message', data: { step: 1, message: { content: [{ type: 'text', text: '收到测试3' }] } } })
+  h.fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'turn/end', data: { turn: null, reason: { kind: 'error', error: { message: 'boom' } } } })
+  const s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'null-turn reply -> REMOVED as completed (no fail)')
+}
+
+console.log('== smoke-host: inbox assistant insertion alone sets sawReply (session/event never delivered) ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // immediate dispatch; no claim, no session/event assistant/message
+  h.insert({ id: 'a1', role: 'assistant', content: [{ type: 'text', text: '收到测试4' }] })
+  h.endTurn(43, 'error', { error: { message: 'post-reply hiccup' } })
+  const s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'inbox assistant fallback -> REMOVED as completed (no fail)')
+}
+
+console.log('== smoke-host: error with NO reply anywhere still fails and pauses ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.endTurn(44, 'error', { error: { message: 'provider refused' } })
+  const s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'failed' && s.paused === true, 'error with no reply -> FAILED and paused')
+}
+
 console.log('== smoke-host: force-settle last-resort cleanup ==')
 {
   const h = makeHarness()

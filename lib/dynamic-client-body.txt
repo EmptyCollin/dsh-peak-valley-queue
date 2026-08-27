@@ -735,7 +735,7 @@ function createClientCore(ctx, call) {
         )
       : React.createElement('div', { className: 'pvq-empty' }, '队列为空')) : null
     const diagLine = st.diag ? React.createElement('div', { className: 'pvq-diag', title: '完成信号计数：s=agent/status, e=turn/end, t=turn-stopping, w=watchdog' },
-      'sig s=' + st.diag.statusEvents + ' e=' + st.diag.turnEndEvents + ' t=' + st.diag.turnStopping + ' w=' + st.diag.watchdogTicks + '｜agent=' + (st.agentStatus || '-')) : null
+      'sig s=' + st.diag.statusEvents + ' e=' + st.diag.turnEndEvents + ' t=' + st.diag.turnStopping + ' w=' + st.diag.watchdogTicks + ' a=' + st.diag.assistantEvents + '｜agent=' + (st.agentStatus || '-')) : null
     const notice = u && u.forceNotice ? React.createElement('div', { className: 'pvq-notice' }, u.forceNotice) : null
     return React.createElement('div', { className: 'pvq-panel' },
       React.createElement('div', { className: 'pvq-panel-header' },

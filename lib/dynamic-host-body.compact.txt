@@ -357,7 +357,7 @@ function createHostCore(ctx, io) {
     if (!task) return
     dispatchTask(task)
   }
-  const diag = { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0 }
+  const diag = { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0, assistantEvents: 0 }
   let lastAgentStatus = null
   let settleTimer = null
   const IDLE_GRACE_MS = 15000
@@ -438,8 +438,12 @@ function createHostCore(ctx, io) {
     const [payload] = evArgs(args)
     if (!payload || !payload.agent || !payload.message) return
     if (payload.agent.id !== sessionId) return
-    if (!state.enabled) return
     const m = payload.message
+    if (m && m.role === 'assistant' && inflight) {
+      inflight.sawReply = true
+      return
+    }
+    if (!state.enabled) return
     const src = m && m.source
     const isUser = m.role === 'user' && src && src.kind === 'user'
     const isOurs = isUser && (
@@ -505,17 +509,22 @@ function createHostCore(ctx, io) {
     if (!inflight) return
     if (event.type === 'turn/end') {
       diag.turnEndEvents++
-      console.log('[pvq] turn/end turn=' + event.data.turn + ' inflight.turn=' + inflight.turn + ' reason=' + (event.data.reason && event.data.reason.kind))
-      if (event.data.turn === inflight.turn) {
+      const turnMatch = inflight.turn === null || event.data.turn == null || event.data.turn === inflight.turn
+      console.log('[pvq] turn/end turn=' + event.data.turn + ' inflight.turn=' + inflight.turn + ' match=' + turnMatch + ' reason=' + (event.data.reason && event.data.reason.kind))
+      if (turnMatch) {
         const reason = event.data.reason
         settleInflight(reason && reason.kind, reason)
       }
-    } else if (event.type === 'assistant/message' && event.data.turn === inflight.turn && inflight.turn !== null) {
-      inflight.sawReply = true
-      if (state.strictMode) {
-        const text = extractText(event.data.message)
-        if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true
-        if (text.indexOf('__TASK_NEED_MORE__') >= 0) inflight.markerNeedMore = true
+    } else if (event.type === 'assistant/message') {
+      diag.assistantEvents++
+      if (inflight.turn === null && typeof event.data.turn === 'number') inflight.turn = event.data.turn
+      if (inflight.turn === null || event.data.turn == null || event.data.turn === inflight.turn) {
+        inflight.sawReply = true
+        if (state.strictMode) {
+          const text = extractText(event.data.message)
+          if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true
+          if (text.indexOf('__TASK_NEED_MORE__') >= 0) inflight.markerNeedMore = true
+        }
       }
     }
   })
@@ -575,7 +584,7 @@ function createHostCore(ctx, io) {
       inflightSince: inflight ? inflight.dispatchedAt : null,
       agentFound: !!agent,
       agentStatus: agent ? agent.status : null,
-      diag: { statusEvents: diag.statusEvents, turnEndEvents: diag.turnEndEvents, turnStopping: diag.turnStopping, watchdogTicks: diag.watchdogTicks },
+      diag: { statusEvents: diag.statusEvents, turnEndEvents: diag.turnEndEvents, turnStopping: diag.turnStopping, watchdogTicks: diag.watchdogTicks, assistantEvents: diag.assistantEvents },
       tasks: state.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null })),
       period: {
         inValley: info.inValley,
