@@ -428,6 +428,23 @@ console.log('== smoke-host: completion via agent/turn-stopping (no turn/end, no 
   ok(s.tasks.length === 1 && s.tasks[0].status === 'running', 'next task dispatched after turn-stopping settle')
 }
 
+console.log('== smoke-host: force-settle last-resort cleanup ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.rpc('set-x', { xMinutes: 1440 }) // canAuto false -> stays pending
+  await h.rpc('add-task', { text: '任务一' })
+  await h.rpc('send-task', { id: (await h.getState()).tasks[0].id }) // dispatch
+  let s = await h.getState()
+  ok(s.inflightTaskId !== null && s.inflightSince != null, 'inflight task tracked with dispatchedAt exposed')
+  const r = await h.rpc('force-settle', { id: s.tasks[0].id })
+  s = await h.getState()
+  ok(r.ok === true && s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'force-settle removes the stuck task without pausing')
+  const r2 = await h.rpc('force-settle', { id: 'nope' })
+  ok(r2.ok === true && r2.settled === false, 'force-settle with no inflight is a safe no-op')
+}
+
 console.log('== smoke-host: switch off -> input passes through ==')
 {
   const h = makeHarness()

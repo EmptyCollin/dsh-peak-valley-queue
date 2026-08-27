@@ -569,6 +569,7 @@ function createHostCore(ctx, io) {
       pausedReason: state.pausedReason,
       inflightTaskId: state.inflightTaskId,
       inflightTask: inflight ? { id: inflight.taskId, text: inflight.task.text } : null,
+      inflightSince: inflight ? inflight.dispatchedAt : null,
       agentFound: !!agent,
       agentStatus: agent ? agent.status : null,
       diag: { statusEvents: diag.statusEvents, turnEndEvents: diag.turnEndEvents, turnStopping: diag.turnStopping, watchdogTicks: diag.watchdogTicks },
@@ -776,6 +777,13 @@ function createHostCore(ctx, io) {
     }
     maybeDispatch()
     return { ok: true }
+  })
+  io.handle('force-settle', (args) => {
+    if (!inflight) return { ok: true, settled: false }
+    const id = args && args.id
+    if (id && inflight.taskId !== id) return { ok: false, reason: 'not-inflight' }
+    settleInflight(null, null, 'force')
+    return { ok: true, settled: true }
   })
   } catch (e) {
     console.error('[pvq] host core apply failed:', e)
