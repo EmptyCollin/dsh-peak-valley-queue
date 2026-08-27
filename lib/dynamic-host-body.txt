@@ -42,19 +42,23 @@ function createHostCore(ctx, io) {
 
   // ---------- state ----------
   const defaults = () => ({
-    version: 4,
+    version: 5,
     enabled: false,
     xMinutes: 30,
-    peak1Start: '09:00',
-    peak1End: '12:00',
-    peak2Start: '14:00',
-    peak2End: '18:00',
+    // DeepSeek official peak rule: Beijing weekday 09:00-12:00 / 14:00-18:00.
+    peakWindows: [
+      { start: '09:00', end: '12:00' },
+      { start: '14:00', end: '18:00' },
+    ],
     peakDays: 'weekdays',
     useLocalTime: true,
     utcOffsetHours: 8,
     strictMode: false,
-    notifyEnabled: false,
+    notifyEnabled: true,
     notifyCommand: '',
+    notifyWebhook: '',
+    notifyBrowser: true,
+    notifyFlash: true,
     paused: false,
     pausedReason: null,
     tasks: [],
@@ -81,6 +85,28 @@ function createHostCore(ctx, io) {
   }
   function padHM(min) {
     return String(Math.floor(min / 60)).padStart(2, '0') + ':' + String(min % 60).padStart(2, '0')
+  }
+  // Normalize a peak-window list: raw array of {start,end} validated & padded,
+  // falling back to the legacy two-window fields, then to the official default.
+  // A valid EMPTY array is preserved (user chose "no peaks at all").
+  function normWindows(raw, legacy) {
+    if (Array.isArray(raw)) {
+      const wins = raw
+        .filter(w => w && typeof w.start === 'string' && typeof w.end === 'string' && parseHM(w.start) !== null && parseHM(w.end) !== null)
+        .map(w => ({ start: padHM(parseHM(w.start)), end: padHM(parseHM(w.end)) }))
+      if (wins.length === raw.length) return wins
+      return null // invalid entries present -> caller decides
+    }
+    const a = parseHM(legacy && legacy.peak1Start)
+    const b = parseHM(legacy && legacy.peak1End)
+    const c = parseHM(legacy && legacy.peak2Start)
+    const d2 = parseHM(legacy && legacy.peak2End)
+    if (a !== null && b !== null) {
+      const wins = [{ start: padHM(a), end: padHM(b) }]
+      if (c !== null && d2 !== null) wins.push({ start: padHM(c), end: padHM(d2) })
+      return wins
+    }
+    return defaults().peakWindows
   }
   function extractText(msg) {
     if (!msg || !Array.isArray(msg.content)) return ''
@@ -155,16 +181,16 @@ function createHostCore(ctx, io) {
       state = {
         enabled: data.enabled === true,
         xMinutes: numClamp(data.xMinutes, 30, 0, 1440),
-        peak1Start: parseHM(data.peak1Start) !== null ? data.peak1Start : '09:00',
-        peak1End: parseHM(data.peak1End) !== null ? data.peak1End : '12:00',
-        peak2Start: parseHM(data.peak2Start) !== null ? data.peak2Start : '14:00',
-        peak2End: parseHM(data.peak2End) !== null ? data.peak2End : '18:00',
+        peakWindows: normWindows(data.peakWindows, data) || defaults().peakWindows,
         peakDays: data.peakDays === 'daily' ? 'daily' : 'weekdays',
         useLocalTime: data.useLocalTime !== false,
         utcOffsetHours: numClamp(data.utcOffsetHours, 8, -12, 14),
         strictMode: data.strictMode === true,
         notifyEnabled: data.notifyEnabled === true,
         notifyCommand: typeof data.notifyCommand === 'string' ? data.notifyCommand : '',
+        notifyWebhook: typeof data.notifyWebhook === 'string' ? data.notifyWebhook : '',
+        notifyBrowser: data.notifyBrowser !== false,
+        notifyFlash: data.notifyFlash !== false,
         paused: data.paused === true,
         pausedReason: typeof data.pausedReason === 'string' ? data.pausedReason : null,
         tasks,
@@ -205,10 +231,14 @@ function createHostCore(ctx, io) {
     const clockMin = Math.floor((clockMs % 86400000) / 60000)
     const nowAbs = clockDay * 1440 + clockMin
     const dow = new Date(clockMs).getUTCDay()
-    const wins = [
-      { s: parseHM(state.peak1Start), e: parseHM(state.peak1End) },
-      { s: parseHM(state.peak2Start), e: parseHM(state.peak2End) },
-    ].filter(w => w.s !== null && w.e !== null)
+    const wins = Array.isArray(state.peakWindows)
+      ? state.peakWindows.filter(w => w && parseHM(w.start) !== null && parseHM(w.end) !== null)
+        .map(w => ({ s: parseHM(w.start), e: parseHM(w.end) }))
+      : []
+    if (wins.length === 0) {
+      // User configured no peak windows -> every minute is off-peak.
+      return { inValley: true, inPeak: false, peakDay: isPeakDay(dow), nextPeakMs: nowMs, secondsToNextPeak: 0, canAuto: true }
+    }
     const inWindow = (min, s, e) => (s <= e ? min >= s && min < e : min >= s || min < e)
     const peakDay = isPeakDay(dow)
     const inPeak = peakDay && wins.some(w => inWindow(clockMin, w.s, w.e))
@@ -285,17 +315,60 @@ function createHostCore(ctx, io) {
     scheduleSave()
     console.log('[pvq] task interrupted: ' + task.id + ' -> ' + note)
   }
-  function runNotify() {
-    if (!state.notifyEnabled || !state.notifyCommand || !shell) return
-    try {
-      const spec = shell.resolve({ command: state.notifyCommand, timeoutMs: 15000 })
-      shell.run(spec).then((r) => {
-        console.log('[pvq] notify exit=' + r.exitCode + ' timedOut=' + r.timedOut)
-      }).catch((e) => {
-        console.error('[pvq] notify run failed:', e)
-      })
-    } catch (e) {
-      console.error('[pvq] notify failed:', e)
+  const PAUSE_TEXT = {
+    'task-failed': '任务执行失败',
+    'task-interrupted': '任务被打断',
+    'task-blocked': '任务阻塞超时',
+  }
+  // Degraded notification chain — every tier is fire-and-forget and can NEVER
+  // block or pause the queue (no approval prompts, no awaited shell):
+  //   1) browser-side notify (client, zero permission),
+  //   2) webhook POST straight from the host via fetch (ntfy / Bark / Server酱
+  //      etc. — no shell, no sandbox approval involved),
+  //   3) legacy shell command (opt-in power-user escape hatch; may hit the
+  //      sandbox/approval flow, log-only on failure).
+  function runNotify(label) {
+    if (!state.notifyEnabled) return
+    const reasonText = label || PAUSE_TEXT[state.pausedReason] || state.pausedReason || '未知原因'
+    const payload = {
+      text: '峰谷排队已暂停：' + reasonText,
+      reason: state.pausedReason || null,
+      at: new Date().toISOString(),
+      queued: state.tasks.length,
+    }
+    if (state.notifyWebhook && typeof fetch === 'function') {
+      try {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null
+        fetch(state.notifyWebhook, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: ctrl ? ctrl.signal : undefined,
+        }).then((r) => {
+          console.log('[pvq] webhook notify status=' + r.status)
+        }).catch((e) => {
+          console.error('[pvq] webhook notify failed:', e)
+        }).finally(() => {
+          if (timer) clearTimeout(timer)
+        })
+      } catch (e) {
+        console.error('[pvq] webhook notify failed:', e)
+      }
+    } else if (state.notifyWebhook) {
+      console.warn('[pvq] webhook notify skipped: fetch unavailable')
+    }
+    if (state.notifyCommand && shell) {
+      try {
+        const spec = shell.resolve({ command: state.notifyCommand, timeoutMs: 15000 })
+        shell.run(spec).then((r) => {
+          console.log('[pvq] notify exit=' + r.exitCode + ' timedOut=' + r.timedOut)
+        }).catch((e) => {
+          console.error('[pvq] notify run failed:', e)
+        })
+      } catch (e) {
+        console.error('[pvq] notify failed:', e)
+      }
     }
   }
 
@@ -481,20 +554,25 @@ function createHostCore(ctx, io) {
   io.handle('get-state', () => {
     const info = periodInfo()
     const agent = agents ? agents.get(sessionId) : undefined
+    const wins = Array.isArray(state.peakWindows) ? state.peakWindows : []
     return {
       ownerSessionId: sessionId || ownerId,
       enabled: state.enabled,
       xMinutes: state.xMinutes,
-      peak1Start: state.peak1Start,
-      peak1End: state.peak1End,
-      peak2Start: state.peak2Start,
-      peak2End: state.peak2End,
+      peakWindows: wins.map(w => ({ start: w.start, end: w.end })),
+      peak1Start: wins[0] ? wins[0].start : '09:00',
+      peak1End: wins[0] ? wins[0].end : '12:00',
+      peak2Start: wins[1] ? wins[1].start : '14:00',
+      peak2End: wins[1] ? wins[1].end : '18:00',
       peakDays: state.peakDays,
       useLocalTime: state.useLocalTime,
       utcOffsetHours: state.utcOffsetHours,
       strictMode: state.strictMode,
       notifyEnabled: state.notifyEnabled,
       notifyCommand: state.notifyCommand,
+      notifyWebhook: state.notifyWebhook,
+      notifyBrowser: state.notifyBrowser,
+      notifyFlash: state.notifyFlash,
       paused: state.paused,
       pausedReason: state.pausedReason,
       inflightTaskId: state.inflightTaskId,
@@ -528,15 +606,22 @@ function createHostCore(ctx, io) {
     return { ok: true }
   })
   io.handle('set-peak', (args) => {
+    // Legacy two-window form; maps onto the window list.
     const a = parseHM(args && args.start1)
     const b = parseHM(args && args.end1)
     const c = parseHM(args && args.start2)
     const d2 = parseHM(args && args.end2)
     if (a === null || b === null || c === null || d2 === null) return { ok: false, reason: 'invalid-time' }
-    state.peak1Start = padHM(a)
-    state.peak1End = padHM(b)
-    state.peak2Start = padHM(c)
-    state.peak2End = padHM(d2)
+    state.peakWindows = [{ start: padHM(a), end: padHM(b) }, { start: padHM(c), end: padHM(d2) }]
+    scheduleSave()
+    return { ok: true }
+  })
+  io.handle('set-peak-windows', (args) => {
+    const raw = Array.isArray(args && args.windows) ? args.windows : null
+    if (raw === null) return { ok: false, reason: 'invalid' }
+    const wins = normWindows(raw, null)
+    if (wins === null) return { ok: false, reason: 'invalid-time' }
+    state.peakWindows = wins
     scheduleSave()
     return { ok: true }
   })
@@ -558,9 +643,17 @@ function createHostCore(ctx, io) {
     return { ok: true }
   })
   io.handle('set-notify', (args) => {
-    state.notifyEnabled = !!(args && args.enabled)
-    state.notifyCommand = args && typeof args.command === 'string' ? args.command : ''
+    if (args && typeof args.enabled === 'boolean') state.notifyEnabled = args.enabled
+    if (args && typeof args.command === 'string') state.notifyCommand = args.command
+    if (args && typeof args.webhook === 'string') state.notifyWebhook = args.webhook
+    if (args && typeof args.browser === 'boolean') state.notifyBrowser = args.browser
+    if (args && typeof args.flash === 'boolean') state.notifyFlash = args.flash
     scheduleSave()
+    return { ok: true }
+  })
+  io.handle('test-notify', () => {
+    if (!state.notifyEnabled) return { ok: true, skipped: 'notify-disabled' }
+    runNotify('测试通知')
     return { ok: true }
   })
   io.handle('update-task', (args) => {

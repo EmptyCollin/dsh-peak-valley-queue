@@ -11,6 +11,15 @@
  */
 import { createHostCore } from '../lib/host-core.js'
 
+// Mock global fetch so host-side webhook notifications can be asserted
+// without touching the network.
+const webhookCalls = []
+const origFetch = globalThis.fetch
+globalThis.fetch = async (url, opts) => {
+  webhookCalls.push({ url: String(url), body: opts && opts.body })
+  return { status: 200 }
+}
+
 let failures = 0
 let checks = 0
 function ok(cond, label) {
@@ -172,7 +181,7 @@ console.log('== smoke-host: failure pauses + drops new input + notify ==')
   await h.rpc('set-session', { sessionId: 'sid-1' })
   await h.rpc('set-enabled', { enabled: true })
   await h.setupValley()
-  await h.rpc('set-notify', { enabled: true, command: 'powershell -c "echo paused"' })
+  await h.rpc('set-notify', { enabled: true, command: 'powershell -c "echo paused"', webhook: 'https://ntfy.sh/pvq-test' })
 
   const m1 = h.userMessage('m1', '任务一')
   h.insert(m1)
@@ -185,6 +194,8 @@ console.log('== smoke-host: failure pauses + drops new input + notify ==')
   ok(s.paused === true && s.pausedReason === 'task-failed', 'failure -> queue paused (reason task-failed)')
   ok(s.tasks.length === 1 && s.tasks[0].status === 'failed', 'failed task stays in queue with status failed')
   ok(h.notifyRuns.length === 1, 'notify command ran on pause')
+  ok(webhookCalls.length === 1 && webhookCalls[0].url === 'https://ntfy.sh/pvq-test', 'webhook POSTed to configured URL on pause')
+  ok(webhookCalls.length === 1 && webhookCalls[0].body && JSON.parse(webhookCalls[0].body).reason === 'task-failed', 'webhook payload carries pause reason')
 
   // paused -> new input dropped, not queued
   const m2 = h.userMessage('m2', '任务二')
@@ -200,6 +211,29 @@ console.log('== smoke-host: failure pauses + drops new input + notify ==')
   s = await h.getState()
   ok(s.tasks.length === 1 && s.tasks[0].status === 'running', 'resumed task dispatched again as running')
   ok(h.notifyRuns.length === 1, 'no extra notify on resume')
+  const before = webhookCalls.length
+  await h.rpc('test-notify', {})
+  ok(webhookCalls.length === before + 1, 'test-notify fires webhook without pausing the queue')
+}
+
+console.log('== smoke-host: peak window list (add/delete/empty/legacy) ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.rpc('set-peak-windows', { windows: [{ start: '08:00', end: '09:00' }, { start: '13:00', end: '14:00' }, { start: '21:00', end: '22:00' }] })
+  let s = await h.getState()
+  ok(s.peakWindows.length === 3 && s.peakWindows[1].start === '13:00', 'three custom windows stored')
+  const bad = await h.rpc('set-peak-windows', { windows: [{ start: '25:00', end: '09:00' }] })
+  ok(bad.ok === false, 'invalid window entry rejected')
+  s = await h.getState()
+  ok(s.peakWindows.length === 3, 'rejected change keeps previous windows')
+  await h.rpc('set-peak-windows', { windows: [] })
+  s = await h.getState()
+  ok(s.peakWindows.length === 0 && s.period.canAuto === true && s.period.inValley === true, 'empty window list -> always valley, canAuto true')
+  await h.rpc('set-peak', { start1: '10:00', end1: '11:00', start2: '15:00', end2: '16:00' })
+  s = await h.getState()
+  ok(s.peakWindows.length === 2 && s.peakWindows[0].start === '10:00' && s.peakWindows[1].start === '15:00', 'legacy set-peak maps to two windows')
 }
 
 console.log('== smoke-host: interrupt pauses ==')
