@@ -52,6 +52,11 @@ function makeHarness() {
     injectCalls: 0,
     followup(msg) {
       this.followupCalls++
+      if (this.throwFollowupOnce) {
+        const err = this.throwFollowupOnce
+        this.throwFollowupOnce = null
+        throw new Error(err)
+      }
       // The real runtime marks the agent busy and inserts the message into the
       // inbox, which fires inbox-inserted; simulate both so the isOurs guard
       // and the status tracking see exactly what production sees.
@@ -552,6 +557,56 @@ console.log('== smoke-host: error with NO reply anywhere still fails and pauses 
   const s = await h.getState()
   ok(s.tasks.length === 1 && s.tasks[0].status === 'failed' && s.paused === true, 'error with no reply -> FAILED and paused')
   ok(!!s.lastFail && s.lastFail.source === 'turn/end' && s.lastFail.reasonKind === 'error' && s.lastFail.sawReply === false && s.lastFail.error === 'provider refused', 'lastFail snapshot captures the failure forensics (src/rk/saw/error)')
+}
+
+console.log('== smoke-host: reentrancy at followup -> task RETRIED, never failed ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  h.agent.throwFollowupOnce = 'session append cannot reenter while another append is being published'
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // interceptor -> dispatch -> followup throws reentrancy -> retry in 100ms
+  const s0 = await h.getState()
+  ok(s0.tasks.length === 1 && !s0.paused, 'reentrant followup does NOT pause/fail the task')
+  await new Promise((r) => setTimeout(r, 250))
+  const s = await h.getState()
+  ok(s.inflightTaskId !== null && !s.paused && s.tasks[0].status === 'running', 'after retry the task is dispatched (running), not failed')
+  h.claim(h.agent.inbox.items[0], 61)
+  h.endTurn(61, 'completed', {})
+  await new Promise((r) => setTimeout(r, 50))
+  const s2 = await h.getState()
+  ok(s2.tasks.length === 0 && s2.inflightTaskId === null && !s2.paused, 'retried task completes normally and leaves the queue')
+}
+
+console.log('== smoke-host: reentrancy reported at turn/end -> task RETRIED, not failed ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.claim(h.agent.inbox.items[0], 71)
+  h.endTurn(71, 'error', { error: { message: 'session append cannot reenter while another append is being published' } })
+  await new Promise((r) => setTimeout(r, 250))
+  const s = await h.getState()
+  ok(s.inflightTaskId !== null && !s.paused && s.tasks[0].status === 'running', 'turn/end reentrancy -> task re-dispatched, not failed/paused')
+}
+
+console.log('== smoke-host: non-reentrancy followup error -> failed with lastFail recorded ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  h.agent.throwFollowupOnce = 'boom at dispatch'
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  const s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'failed' && s.paused === true, 'non-reentrant followup error -> FAILED and paused')
+  ok(!!s.lastFail && s.lastFail.source === 'fail' && s.lastFail.error === 'boom at dispatch', 'lastFail recorded for direct failTask path')
 }
 
 console.log('== smoke-host: force-settle last-resort cleanup ==')

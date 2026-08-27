@@ -272,6 +272,15 @@ function createHostCore(ctx, io) {
     reinsertTask(task, index)
     setPaused('task-failed')
     scheduleSave()
+    lastFail = {
+      at: Date.now(),
+      source: 'fail',
+      reasonKind: 'error',
+      sawReply: false,
+      turn: inflight ? inflight.turn : null,
+      eventTurn: lastEventTurn,
+      error,
+    }
     console.log('[pvq] task failed: ' + task.id + ' -> ' + error)
   }
   function interruptTask(task, index, note, pauseReason) {
@@ -342,7 +351,15 @@ function createHostCore(ctx, io) {
     } catch (e) {
       inflight = null
       state.inflightTaskId = null
-      failTask(task, String((e && e.message) || e), index)
+      const msg = String((e && e.message) || e)
+      if (isReentrancyError(msg)) {
+        task.status = 'pending'
+        task.error = null
+        console.log('[pvq] followup reentrant -> retry task ' + task.id)
+        deferDispatch(100)
+        return false
+      }
+      failTask(task, msg, index)
       return false
     }
   }
@@ -356,6 +373,25 @@ function createHostCore(ctx, io) {
     const task = state.tasks.find(t => t.status === 'pending')
     if (!task) return
     dispatchTask(task)
+  }
+  function isReentrancyError(msg) {
+    return typeof msg === 'string' && (msg.indexOf('reenter') >= 0 || msg.indexOf('another append') >= 0)
+  }
+  let deferScheduled = false
+  function deferDispatch(ms) {
+    const delay = typeof ms === 'number' ? ms : 0
+    if (deferScheduled) return
+    deferScheduled = true
+    const run = () => { deferScheduled = false; maybeDispatch() }
+    const timerSvc = ctx.get('timer')
+    if (timerSvc && typeof timerSvc.timeout === 'function') {
+      try { timerSvc.timeout(run, delay); return } catch (e) { deferScheduled = false }
+    }
+    if (typeof setTimeout === 'function') {
+      setTimeout(run, delay)
+      return
+    }
+    run()
   }
   const diag = { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0, assistantEvents: 0 }
   let lastFail = null
@@ -399,6 +435,13 @@ function createHostCore(ctx, io) {
     const task = current.task
     if (reasonKind === 'error' && !current.sawReply) {
       const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
+      if (isReentrancyError(detail)) {
+        current.task.status = 'pending'
+        current.task.error = null
+        console.log('[pvq] settle ' + current.task.id + ' RETRY (reentrancy) -> ' + detail)
+        deferDispatch(100)
+        return
+      }
       failTask(task, detail, current.index)
       lastFail = {
         at: Date.now(),

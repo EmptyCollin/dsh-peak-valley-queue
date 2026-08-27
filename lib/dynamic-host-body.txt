@@ -317,6 +317,15 @@ function createHostCore(ctx, io) {
     reinsertTask(task, index)
     setPaused('task-failed')
     scheduleSave()
+    lastFail = {
+      at: Date.now(),
+      source: 'fail',
+      reasonKind: 'error',
+      sawReply: false,
+      turn: inflight ? inflight.turn : null,
+      eventTurn: lastEventTurn,
+      error,
+    }
     console.log('[pvq] task failed: ' + task.id + ' -> ' + error)
   }
   function interruptTask(task, index, note, pauseReason) {
@@ -391,7 +400,17 @@ function createHostCore(ctx, io) {
     } catch (e) {
       inflight = null
       state.inflightTaskId = null
-      failTask(task, String((e && e.message) || e), index)
+      const msg = String((e && e.message) || e)
+      if (isReentrancyError(msg)) {
+        // transient: the intercepted input's append is still publishing; the
+        // task is fine, dispatch again shortly instead of failing it
+        task.status = 'pending'
+        task.error = null
+        console.log('[pvq] followup reentrant -> retry task ' + task.id)
+        deferDispatch(100)
+        return false
+      }
+      failTask(task, msg, index)
       return false
     }
   }
@@ -405,6 +424,29 @@ function createHostCore(ctx, io) {
     const task = state.tasks.find(t => t.status === 'pending')
     if (!task) return
     dispatchTask(task)
+  }
+  // The agent loop raises "session append cannot reenter while another append
+  // is being published" when followup() runs inside the inbox-inserted publish
+  // of the very input we just intercepted. That is a TRANSIENT race, not a
+  // task failure: re-schedule the dispatch shortly and the append has settled.
+  function isReentrancyError(msg) {
+    return typeof msg === 'string' && (msg.indexOf('reenter') >= 0 || msg.indexOf('another append') >= 0)
+  }
+  let deferScheduled = false
+  function deferDispatch(ms) {
+    const delay = typeof ms === 'number' ? ms : 0
+    if (deferScheduled) return
+    deferScheduled = true
+    const run = () => { deferScheduled = false; maybeDispatch() }
+    const timerSvc = ctx.get('timer')
+    if (timerSvc && typeof timerSvc.timeout === 'function') {
+      try { timerSvc.timeout(run, delay); return } catch (e) { deferScheduled = false }
+    }
+    if (typeof setTimeout === 'function') {
+      setTimeout(run, delay)
+      return
+    }
+    run()
   }
   // ---------- settle / watchdog / status ----------
   // Completion is judged from REDUNDANT signals so one missed event can never
@@ -471,6 +513,15 @@ function createHostCore(ctx, io) {
     // not fail the task and re-pause the queue.
     if (reasonKind === 'error' && !current.sawReply) {
       const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
+      if (isReentrancyError(detail)) {
+        // the turn itself hit the transient reentrancy wall (no reply was ever
+        // produced); put the task back and dispatch again instead of failing
+        current.task.status = 'pending'
+        current.task.error = null
+        console.log('[pvq] settle ' + current.task.id + ' RETRY (reentrancy) -> ' + detail)
+        deferDispatch(100)
+        return
+      }
       failTask(task, detail, current.index)
       lastFail = {
         at: Date.now(),
