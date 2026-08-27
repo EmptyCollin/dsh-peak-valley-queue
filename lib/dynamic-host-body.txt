@@ -319,11 +319,11 @@ function createHostCore(ctx, io) {
     scheduleSave()
     console.log('[pvq] task failed: ' + task.id + ' -> ' + error)
   }
-  function interruptTask(task, index, note) {
+  function interruptTask(task, index, note, pauseReason) {
     task.status = 'interrupted'
     task.error = note
     reinsertTask(task, index)
-    setPaused('task-interrupted')
+    setPaused(pauseReason || 'task-interrupted')
     scheduleSave()
     console.log('[pvq] task interrupted: ' + task.id + ' -> ' + note)
   }
@@ -404,8 +404,43 @@ function createHostCore(ctx, io) {
     if (!task) return
     dispatchTask(task)
   }
+  // ---------- settle / watchdog / status ----------
+  // Completion is judged from REDUNDANT signals so one missed event can never
+  // leave a task stuck in "执行中":
+  //   1. session/event turn/end — precise reason (completed/aborted/error/...),
+  //   2. agent/status 'idle' — guaranteed backstop: the loop always flips the
+  //      agent idle after the turn closes (turn/end gets a short window first
+  //      so the precise reason wins when both arrive),
+  //   3. the 10s watchdog — backstop for a turn that never started.
+  let lastAgentStatus = null
+  let idleSettleTimer = null
+  function cancelIdleSettle() {
+    if (idleSettleTimer === null) return
+    const t = idleSettleTimer
+    idleSettleTimer = null
+    try {
+      if (typeof t === 'function') t()
+      else if (typeof clearTimeout === 'function') clearTimeout(t)
+    } catch (e) {}
+  }
+  function settleFromIdle() {
+    idleSettleTimer = null
+    if (!inflight) return
+    settleInflight(inflight.turn === null ? 'blocked' : null, null)
+  }
+  function scheduleIdleSettle() {
+    cancelIdleSettle()
+    const timerSvc = ctx.get('timer')
+    if (timerSvc && typeof timerSvc.timeout === 'function') {
+      try { idleSettleTimer = timerSvc.timeout(settleFromIdle, 500) } catch (e) { idleSettleTimer = null }
+    }
+    if (idleSettleTimer === null && typeof setTimeout === 'function') {
+      idleSettleTimer = setTimeout(settleFromIdle, 500)
+    }
+  }
   function settleInflight(reasonKind, reasonObj) {
     if (!inflight) return
+    cancelIdleSettle()
     const current = inflight
     inflight = null
     state.inflightTaskId = null
@@ -421,7 +456,7 @@ function createHostCore(ctx, io) {
       else if (reasonKind === 'aborted') note = '任务被打断（已取消）'
       else if (reasonKind === 'max-tokens') note = '达到输出上限，任务未完成'
       else note = '任务未进入执行'
-      interruptTask(task, current.index, note)
+      interruptTask(task, current.index, note, reasonKind === 'blocked' ? 'task-blocked' : undefined)
       maybeDispatch()
       return
     }
@@ -439,7 +474,11 @@ function createHostCore(ctx, io) {
       failTask(cur.task, '会话代理已失效')
       return
     }
-    if (agent.status === 'idle') settleInflight(inflight.turn === null ? 'blocked' : null, null)
+    // agent.status may not be a live readable property on the registry object;
+    // lastAgentStatus (from agent/status events) is the reliable idle signal.
+    if (agent.status === 'idle' || lastAgentStatus === 'idle') {
+      settleInflight(inflight.turn === null ? 'blocked' : null, null)
+    }
   }
 
   // ---------- events ----------
@@ -472,18 +511,42 @@ function createHostCore(ctx, io) {
     const [payload] = evArgs(args)
     if (!inflight || !payload || !payload.message || !payload.agent) return
     if (payload.agent.id !== inflight.agentId) return
-    if (payload.message.id === inflight.messageId) {
+    // The loop may normalize the message id, so do NOT rely on the id match:
+    // while a task is inflight it is the only claimable message (input is
+    // intercepted), so any claim on this agent records its turn.
+    if (inflight.turn === null) {
       inflight.turn = payload.turn
-      console.log('[pvq] task ' + inflight.taskId + ' claimed at turn ' + payload.turn)
+      console.log('[pvq] task ' + inflight.taskId + ' claimed at turn ' + payload.turn + ' (msg ' + payload.message.id + ')')
+    }
+  })
+  ctx.on('agent/status', (...args) => {
+    const [payload] = evArgs(args)
+    if (!payload || !payload.agent || typeof payload.status !== 'string') return
+    if (payload.agent.id !== sessionId) return
+    lastAgentStatus = payload.status
+    if (payload.status === 'idle' && inflight) {
+      // turn/end should land right after the turn closes with the precise
+      // reason; give it a short window, then settle from idle.
+      scheduleIdleSettle()
     }
   })
   ctx.on('session/event', (...args) => {
     const [session, event] = evArgs(args)
-    if (!inflight || !session || session.id !== sessionId) return
     if (!event || event.type === undefined || !event.data) return
-    if (event.type === 'turn/end' && event.data.turn === inflight.turn) {
-      const reason = event.data.reason
-      settleInflight(reason && reason.kind, reason)
+    const evSessionId = session && session.id
+    if (evSessionId !== sessionId) {
+      if (event.type === 'turn/end') {
+        console.log('[pvq] turn/end for OTHER session ' + evSessionId + ' (ours: ' + sessionId + ') — ignored')
+      }
+      return
+    }
+    if (!inflight) return
+    if (event.type === 'turn/end') {
+      console.log('[pvq] turn/end turn=' + event.data.turn + ' inflight.turn=' + inflight.turn + ' reason=' + (event.data.reason && event.data.reason.kind))
+      if (event.data.turn === inflight.turn) {
+        const reason = event.data.reason
+        settleInflight(reason && reason.kind, reason)
+      }
     } else if (event.type === 'assistant/message' && state.strictMode && event.data.turn === inflight.turn && inflight.turn !== null) {
       const text = extractText(event.data.message)
       if (text.indexOf('__TASK_DONE__') >= 0) inflight.markerOk = true

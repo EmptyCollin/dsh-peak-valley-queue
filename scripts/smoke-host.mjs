@@ -53,9 +53,10 @@ function makeHarness() {
     followup(msg) {
       this.followupCalls++
       // The real runtime marks the agent busy and inserts the message into the
-      // inbox, which fires inbox-inserted; simulate that so the isOurs guard
-      // is exercised exactly as in production (dispatch -> inserted -> skip).
+      // inbox, which fires inbox-inserted; simulate both so the isOurs guard
+      // and the status tracking see exactly what production sees.
       this.status = 'running'
+      fire('agent/status', { agent: this, status: 'running' })
       inbox.items.push(msg)
       fire('agent/inbox/inserted', { agent: this, message: msg })
     },
@@ -117,6 +118,7 @@ function makeHarness() {
     },
     userMessage: (id, text) => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user', rpcId: undefined } }),
     claim: (msg, turn) => fire('agent/inbox/claimed', { agent, message: msg, turn }),
+    status: (st) => fire('agent/status', { agent, status: st }),
     endTurn: (turn, reasonKind, reasonObj) => fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'turn/end', data: { turn, reason: { kind: reasonKind, ...(reasonObj || {}) } } }),
     agentError: (turn) => fire('agent/error', { agent, turn }),
   }
@@ -310,6 +312,47 @@ console.log('== smoke-host: merge-task + reorder-tasks ==')
   h.claim(dispatched, 5)
   const r3 = await h.rpc('merge-task', { id: s.tasks[0].id })
   ok(r3.ok === false && r3.reason === 'busy', 'merge of the inflight task rejected')
+}
+
+console.log('== smoke-host: completion via agent/status backstop (missed turn/end) ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.intervals[0]()
+  // claim arrives with a NORMALIZED message id (the loop rewrites ids) —
+  // the turn must still be recorded
+  h.fire('agent/inbox/claimed', { agent: h.agent, message: { id: 'rewritten-id', role: 'user', content: [] }, turn: 11 })
+  let s = await h.getState()
+  ok(s.tasks.length === 1 && s.inflightTaskId !== null, 'claim with rewritten message id still tracked')
+  // NO turn/end event at all — only the agent flipping idle
+  h.status('idle')
+  await new Promise((r) => setTimeout(r, 700))
+  s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'agent idle backstop settles the completed task (queue not blocked)')
+  // the next task auto-dispatches right after
+  await h.rpc('add-task', { text: '任务二' })
+  h.intervals[0]()
+  s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'running', 'next task auto-dispatched after settle')
+}
+
+console.log('== smoke-host: unclaimed task + idle -> blocked interrupt ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.intervals[0]() // dispatched but never claimed
+  h.status('idle')
+  await new Promise((r) => setTimeout(r, 700))
+  const s = await h.getState()
+  ok(s.paused === true && s.pausedReason === 'task-blocked' && s.tasks.length === 1 && s.tasks[0].status === 'interrupted', 'unclaimed task + idle -> blocked interrupt + pause')
 }
 
 console.log('== smoke-host: switch off -> input passes through ==')

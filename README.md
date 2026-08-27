@@ -15,7 +15,7 @@ UI 与侧边板**解耦**：默认关闭（不创建任何面板）；开启时�
 
 ## 任务状态判定
 
-以轮次生命周期（`turn/end` reason：`completed | aborted | error | max-tokens | blocked` + `agent/error`）精确区分：
+以轮次生命周期（`turn/end` reason：`completed | aborted | error | max-tokens | blocked` + `agent/error`）精确区分；**完成判定为冗余多信号**：`turn/end` 给出精确原因，`agent/status → idle` 与 10s watchdog 兜底——任一事件漏掉都不会让任务卡在「执行中」阻塞队列。
 
 | 状态 | 含义 | 处理 |
 | --- | --- | --- |
