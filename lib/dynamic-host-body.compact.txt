@@ -4,9 +4,9 @@ return {
 function createHostCore(ctx, io) {
   try {
   const agents = ctx.get('agents')
-  const fs = ctx.get('fs')
-  const shell = ctx.get('shell')
-  const sandboxPolicy = ctx.get('sandboxPolicy')
+  const fs = () => ctx.get('fs')
+  const shell = () => ctx.get('shell')
+  const sandboxPolicy = () => ctx.get('sandboxPolicy')
   let sessionId = null
   let inflight = null
   let writeChain = Promise.resolve()
@@ -77,8 +77,9 @@ function createHostCore(ctx, io) {
   }
   function queueDirSpec() {
     const dir = '.dsh/peak-valley-queue'
-    if (sandboxPolicy && typeof sandboxPolicy.workspaceRoot === 'string' && sandboxPolicy.workspaceRoot) {
-      return { base: sandboxPolicy.workspaceRoot, dir }
+    const sp = sandboxPolicy()
+    if (sp && typeof sp.workspaceRoot === 'string' && sp.workspaceRoot) {
+      return { base: sp.workspaceRoot, dir }
     }
     return { base: null, dir }
   }
@@ -87,20 +88,21 @@ function createHostCore(ctx, io) {
     return { base: d.base, rel: d.dir + '/' + sessionId + '.json' }
   }
   function policyArg() {
-    return sandboxPolicy && typeof sandboxPolicy.resolve === 'function' ? sandboxPolicy.resolve({}) : undefined
+    const sp = sandboxPolicy()
+    return sp && typeof sp.resolve === 'function' ? sp.resolve({}) : undefined
   }
   async function resolveTarget(rel) {
     const d = queueDirSpec()
-    return fs.resolve(rel, d.base ? { cwd: d.base } : undefined)
+    return fs().resolve(rel, d.base ? { cwd: d.base } : undefined)
   }
   async function loadOwner() {
-    if (ownerLoaded || !fs) return
+    if (ownerLoaded || !fs()) return
     ownerLoaded = true
     try {
       const target = await resolveTarget('.dsh/peak-valley-queue/owner.json')
-      const info = await fs.stat(target)
+      const info = await fs().stat(target)
       if (!info) return
-      const data = JSON.parse(await fs.readText(target))
+      const data = JSON.parse(await fs().readText(target))
       if (data && typeof data.sessionId === 'string') {
         ownerId = data.sessionId
       }
@@ -109,24 +111,24 @@ function createHostCore(ctx, io) {
     }
   }
   function saveOwner() {
-    if (!fs || !ownerId) return
+    if (!fs() || !ownerId) return
     writeChain = writeChain.then(async () => {
       try {
         const target = await resolveTarget('.dsh/peak-valley-queue/owner.json')
-        await fs.writeText(target, JSON.stringify({ sessionId: ownerId }), undefined, undefined, policyArg())
+        await fs().writeText(target, JSON.stringify({ sessionId: ownerId }), undefined, undefined, policyArg())
       } catch (e) {
         console.error('[pvq] owner persist failed:', e)
       }
     })
   }
   async function loadState() {
-    if (!fs || !sessionId) return
+    if (!fs() || !sessionId) return
     try {
       const spec = stateFileSpec()
-      const target = await fs.resolve(spec.rel, spec.base ? { cwd: spec.base } : undefined)
-      const info = await fs.stat(target)
+      const target = await fs().resolve(spec.rel, spec.base ? { cwd: spec.base } : undefined)
+      const info = await fs().stat(target)
       if (!info) return
-      const text = await fs.readText(target)
+      const text = await fs().readText(target)
       const data = JSON.parse(text)
       if (!data || typeof data !== 'object') return
       const tasks = Array.isArray(data.tasks)
@@ -160,12 +162,12 @@ function createHostCore(ctx, io) {
     }
   }
   function scheduleSave() {
-    if (!fs || !sessionId) return
+    if (!fs() || !sessionId) return
     writeChain = writeChain.then(async () => {
       try {
         const spec = stateFileSpec()
-        const target = await fs.resolve(spec.rel, spec.base ? { cwd: spec.base } : undefined)
-        await fs.writeText(target, JSON.stringify(state, null, 2), undefined, undefined, policyArg())
+        const target = await fs().resolve(spec.rel, spec.base ? { cwd: spec.base } : undefined)
+        await fs().writeText(target, JSON.stringify(state, null, 2), undefined, undefined, policyArg())
       } catch (e) {
         console.error('[pvq] persist failed:', e)
       }
@@ -290,10 +292,10 @@ function createHostCore(ctx, io) {
   }
   function runNotify() {
     if (!state.notifyEnabled) return
-    if (!state.notifyCommand || !shell) return
+    if (!state.notifyCommand || !shell()) return
     try {
-      const spec = shell.resolve({ command: state.notifyCommand, timeoutMs: 15000 })
-      shell.run(spec).then(() => {}).catch((e) => {
+      const spec = shell().resolve({ command: state.notifyCommand, timeoutMs: 15000 })
+      shell().run(spec).then(() => {}).catch((e) => {
         console.error('[pvq] notify run failed:', e)
       })
     } catch (e) {
