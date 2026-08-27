@@ -452,13 +452,9 @@ function createHostCore(ctx, io) {
     } catch (e) {
       return
     }
-    if (!state.paused) {
-      addTask(extractText(m))
-      console.log('[pvq] intercepted input -> queue (' + m.id + ')')
-      maybeDispatch()
-    } else {
-      console.log('[pvq] paused: dropped input (' + m.id + ')')
-    }
+    addTask(extractText(m))
+    console.log('[pvq] intercepted input -> queue (' + m.id + ')' + (state.paused ? ' (paused: waiting)' : ''))
+    maybeDispatch()
   })
   ctx.on('agent/inbox/claimed', (...args) => {
     const [payload] = evArgs(args)

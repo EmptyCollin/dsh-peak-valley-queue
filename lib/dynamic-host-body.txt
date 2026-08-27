@@ -532,15 +532,15 @@ function createHostCore(ctx, io) {
     } catch (e) {
       return
     }
-    if (!state.paused) {
-      addTask(extractText(m))
-      console.log('[pvq] intercepted input -> queue (' + m.id + ')')
-      // Dispatch immediately when in valley and idle — do NOT wait for the
-      // 10s scheduler tick, or the delay reads as a stall.
-      maybeDispatch()
-    } else {
-      console.log('[pvq] paused: dropped input (' + m.id + ')')
-    }
+    // Always queue — paused or not. Silently dropping the user's message
+    // (remove from inbox + discard) eats it with no trace: not in chat, not
+    // in the queue, never sent. While paused the dispatch gate below keeps
+    // it waiting until 继续任务.
+    addTask(extractText(m))
+    console.log('[pvq] intercepted input -> queue (' + m.id + ')' + (state.paused ? ' (paused: waiting)' : ''))
+    // Dispatch immediately when in valley and idle — do NOT wait for the
+    // 10s scheduler tick, or the delay reads as a stall. (No-op while paused.)
+    maybeDispatch()
   })
   ctx.on('agent/inbox/claimed', (...args) => {
     const [payload] = evArgs(args)

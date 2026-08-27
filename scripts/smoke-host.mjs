@@ -191,11 +191,11 @@ console.log('== smoke-host: failure pauses + drops new input + notify ==')
   ok(s.tasks.length === 1 && s.tasks[0].status === 'failed', 'failed task stays in queue with status failed')
   ok(h.notifyRuns.length === 1, 'notify command ran on pause')
 
-  // paused -> new input dropped, not queued
+  // paused -> new input is QUEUED (never silently dropped/sent)
   const m2 = h.userMessage('m2', '任务二')
   h.insert(m2)
   s = await h.getState()
-  ok(s.tasks.length === 1 && !h.agent.inbox.items.some((x) => x && x.id === 'm2'), 'input dropped while paused (not queued, removed from inbox)')
+  ok(s.tasks.length === 2 && !h.agent.inbox.items.some((x) => x && x.id === 'm2') && s.tasks[1].text === '任务二', 'input while paused is queued (not sent, not dropped)')
 
   // continue -> resumes and re-dispatches the failed task as pending
   await h.rpc('continue-queue', {})
@@ -203,7 +203,7 @@ console.log('== smoke-host: failure pauses + drops new input + notify ==')
   ok(s.paused === false && s.pausedReason === null, 'continue-queue clears pause')
   h.intervals[0]()
   s = await h.getState()
-  ok(s.tasks.length === 1 && s.tasks[0].status === 'running', 'resumed task dispatched again as running')
+  ok(s.tasks.length === 2 && s.tasks[0].status === 'running', 'resumed task dispatched again as running (queued input waits behind)')
   ok(h.notifyRuns.length === 1, 'no extra notify on resume')
 }
 
