@@ -1,13 +1,17 @@
 # dsh-peak-valley-queue
 
-DeepSeek Harness 峰谷任务排队插件。开启开关后，输入框消息不再直接发送，而是进入任务队列；定时器在 **谷段**（DeepSeek API 峰谷计价中非峰段时段）且距下一峰段超过 x 分钟时，按序自动派发；支持编辑 / 删除 / 拖拽排序 / 手动「送出」/ 暂停恢复（继续任务会重排失败/打断的任务）/ 浏览器系统通知（暂停时提醒，每 30 分钟重复）+ 可选自定义命令 / 可选的严格完成标志校验。峰段为可增删的时段列表（默认 DeepSeek 官方规则）。队列与配置本地持久化。UI 为 better-sidebar 页签（激活时添加并选中，停用时关闭；无 better-sidebar 时回退到输入框上方折叠面板，迁移到页签后回退面板会被移除）。
+DeepSeek Harness 峰谷任务排队插件。开启开关后，输入框消息不再直接发送，而是进入任务队列；定时器在 **谷段**（DeepSeek API 峰谷计价中非峰段时段）且距下一峰段超过 x 分钟时，按序自动派发；支持 UI 直接添加任务 / 编辑 / 删除 / 拖拽排序 / 手动「送出」/ 暂停恢复（继续任务会重排失败/打断的任务）/ 浏览器系统通知（暂停时提醒，每 30 分钟重复）+ 可选自定义命令 / 可选的严格完成标志校验。峰段为可增删的时段列表（默认 DeepSeek 官方规则，允许重叠时段）。队列与配置本地持久化。
+
+UI 与侧边板**解耦**：默认关闭（不创建任何面板）；开启时动态探测可挂载的侧边板服务（候选多个、任选其一），以其页签作为根面板；若无任何侧边板，则插件在 `shell.overlay` 上**自建浮动侧边板**（可收起），并在侧边板出现/消失时自动迁移。
 
 ## 峰谷规则（DeepSeek 官方）
 
 按 [api-docs.deepseek.com/zh-cn/quick_start/pricing](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)：
 **峰段 = 北京时间周一至周五 09:00–12:00、14:00–18:00**，其余（周末、午休、夜间）为谷段。
 
-峰段为**可增删的时段列表**（配置区「＋ 添加时段」/ 行尾 ✕），默认即官方规则；清空列表 = 全天谷段（随时自动执行）。另可配置周末是否算峰段、时区。
+峰段为**可增删的时段列表**（配置区「＋ 时段」/ 行尾 ✕），默认即官方规则；允许时段**重叠**（便于功能测试/临时调整）；清空列表 = 全天谷段（随时自动执行）。另可配置周末是否算峰段、时区。
+
+状态行随峰谷切换：**谷段**显示「距下一峰段 X」，**峰段**显示「距下一谷段 X」。
 
 ## 任务状态判定
 
@@ -41,7 +45,7 @@ lib/
 scripts/
   build-dynamic.mjs   # node scripts/build-dynamic.mjs 重新生成动态体
   build-bundle.mjs    # 生成客户端静态 bundle（__ModuleLoader__ 自注册）
-  smoke-bundle.mjs    # 客户端冒烟：无/有 better-sidebar + 晚迁移（回退面板被移除、页签接管）
+  smoke-bundle.mjs    # 客户端冒烟：无侧边板→自建浮动侧边板 / 有侧边板→注册不打开（默认关）/ 晚迁移 float→tab→float
   smoke-host.mjs      # 宿主核心回归（mock ctx/agents，见「开发」）
 ```
 
@@ -82,4 +86,4 @@ npm run smoke    # 仅跑冒烟测试（scripts/smoke-bundle.mjs + scripts/smoke
 npm run test     # 重建 bundle 后跑全部冒烟
 ```
 
-`scripts/smoke-host.mjs` 用 mock ctx/agents 驱动宿主核心，回归覆盖：入队拦截、谷段派发、派发消息不被自身重复入队（isOurs 修复）、完成移除、失败/打断暂停、暂停时丢弃新输入、继续任务重排重派、开关关闭直通。
+`scripts/smoke-host.mjs` 用 mock ctx/agents 驱动宿主核心，回归覆盖：入队拦截、谷段派发、派发消息不被自身重复入队（isOurs 修复）、完成移除、失败/打断暂停、暂停时丢弃新输入、继续任务重排重派、UI 添加任务（add-task RPC）、重叠时段、开关关闭直通。`scripts/smoke-bundle.mjs` 覆盖客户端三场景：无侧边板→自建浮动侧边板、有侧边板→注册页签但不打开（默认关）、晚迁移 float→tab→float 且清理干净。

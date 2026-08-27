@@ -220,6 +220,35 @@ console.log('== smoke-host: peak window list (add/delete/empty/legacy) ==')
   await h.rpc('set-peak', { start1: '10:00', end1: '11:00', start2: '15:00', end2: '16:00' })
   s = await h.getState()
   ok(s.peakWindows.length === 2 && s.peakWindows[0].start === '10:00' && s.peakWindows[1].start === '15:00', 'legacy set-peak maps to two windows')
+  // overlapping windows are allowed (for testing / usability)
+  await h.rpc('set-peak-windows', { windows: [{ start: '08:00', end: '12:00' }, { start: '10:00', end: '14:00' }] })
+  s = await h.getState()
+  ok(s.peakWindows.length === 2 && s.peakWindows[1].start === '10:00', 'overlapping windows accepted and stored')
+  ok(typeof s.period.secondsToNextValley === 'number' && s.period.secondsToNextValley >= 0, 'period reports secondsToNextValley')
+}
+
+console.log('== smoke-host: add-task via UI RPC ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  const r1 = await h.rpc('add-task', { text: '手动添加' })
+  ok(r1.ok === false && r1.reason === 'disabled', 'add-task rejected while queue disabled')
+  await h.rpc('set-enabled', { enabled: true })
+  await h.rpc('set-peak-windows', { windows: [] }) // no peak -> never pauses
+  const r2 = await h.rpc('add-task', { text: '  手动任务  ' })
+  let s = await h.getState()
+  ok(r2.ok === true && s.tasks.length === 1 && s.tasks[0].text === '手动任务', 'add-task enqueues trimmed text while enabled')
+  const r3 = await h.rpc('add-task', { text: '' })
+  ok(r3.ok === false, 'add-task rejects empty text')
+  // paused -> add-task rejected like intercepted input
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.intervals[0]()
+  const dispatched = h.agent.inbox.items[0]
+  h.claim(dispatched, 1)
+  h.endTurn(1, 'aborted', {})
+  const r4 = await h.rpc('add-task', { text: '暂停时' })
+  ok(r4.ok === false && r4.reason === 'paused', 'add-task rejected while paused')
 }
 
 console.log('== smoke-host: interrupt pauses ==')

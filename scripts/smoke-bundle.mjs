@@ -1,12 +1,13 @@
 // scripts/smoke-bundle.mjs — verify lib/client.bundle.js:
 //   1. self-registers via window.__ModuleLoader__.load({ id, factory }),
 //   2. the factory exports the cordis client plugin shape (name/inject/apply),
-//   3. apply(ctx) does NOT throw with a mocked ctx — with and without
-//      ctx.betterSidebar (the fallback path that previously killed the boot
-//      with a single-slot "details" priority conflict must now register on the
-//      additive composer dock instead),
-//   4. late better-sidebar migration disposes the dock fallback (no ghost
-//      panel above the composer) and registers the tab.
+//   3. apply(ctx) does NOT throw with a mocked ctx:
+//      - without any sidebar service -> the plugin builds its own floating
+//        sidebar on shell.overlay (default OFF: no tab/panel opened),
+//      - with a sidebar service -> registers a tab descriptor but does NOT
+//        open it until the queue is enabled,
+//      - late sidebar appearance migrates float -> tab (float disposed),
+//        sidebar disappearance migrates back (tab closed).
 // Run after build-bundle.mjs: node scripts/smoke-bundle.mjs
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
@@ -72,7 +73,7 @@ function makeCtx(betterSidebar) {
       if (name === 'betterSidebar') return bs
       return undefined
     },
-    effect(cb) { effects.push(cb()) }, // real cordis runs the effect callback immediately; keep its cleanup
+    effect(cb) { effects.push(cb()) },
     interval(fn) { intervalFns.push(fn) },
     on() {},
     __setBs(v) { bs = v },
@@ -83,21 +84,24 @@ function makeCtx(betterSidebar) {
   }
 }
 
-// Scenario A: no betterSidebar -> additive dock fallback, must not throw.
+// Scenario A: no sidebar service -> self-built floating sidebar on
+// shell.overlay; queue default OFF (nothing opened).
 {
   const ctx = makeCtx(false)
   plugin.apply(ctx)
   const names = ctx.__registered.map((r) => r.name).sort()
-  const expect = ['conversation.input.dock', 'conversation.input.left', 'conversation.session.header.utilities']
+  const expect = ['conversation.input.left', 'conversation.session.header.utilities', 'shell.overlay']
   for (const n of expect) {
-    if (!names.includes(n)) throw new Error('FAIL(no-bs): missing slot registration ' + n)
+    if (!names.includes(n)) throw new Error('FAIL(no-sidebar): missing slot registration ' + n)
   }
-  if (names.includes('details')) throw new Error('FAIL(no-bs): registered on single-slot "details"')
-  if (ctx.__effects.length !== 0) throw new Error('FAIL(no-bs): unexpected ctx.effect')
-  console.log('smoke: apply OK (no betterSidebar) — slots:', names.join(', '))
+  if (names.includes('conversation.input.dock')) throw new Error('FAIL(no-sidebar): stale composer dock registered')
+  if (ctx.__tabCalls.openTab.length !== 0) throw new Error('FAIL(no-sidebar): panel opened while queue is off')
+  if (ctx.__effects.length !== 0) throw new Error('FAIL(no-sidebar): unexpected ctx.effect')
+  console.log('smoke: apply OK (no sidebar) — self-built floating sidebar on shell.overlay, nothing opened')
 }
 
-// Scenario B: betterSidebar present -> tab registration path, cleanup closes tab.
+// Scenario B: sidebar service present -> tab descriptor registered, NOT opened
+// (queue is off by default).
 {
   const ctx = makeCtx(true)
   plugin.apply(ctx)
@@ -105,36 +109,35 @@ function makeCtx(betterSidebar) {
   const descriptor = ctx.__tabCalls.registerTab[0]
   if (descriptor.id !== 'pvq-queue') throw new Error('FAIL(bs): tab id ' + descriptor.id)
   if (typeof descriptor.component !== 'function') throw new Error('FAIL(bs): tab component missing')
-  if (ctx.__tabCalls.openTab.length !== 1 || ctx.__tabCalls.openTab[0].type !== 'pvq-queue') throw new Error('FAIL(bs): openTab not called with pvq-queue')
-  if (ctx.__effects.length !== 1) throw new Error('FAIL(bs): ctx.effect not registered once')
-  const cleanup = ctx.__effects[0]
-  if (typeof cleanup !== 'function') throw new Error('FAIL(bs): effect did not return cleanup')
-  cleanup()
-  if (ctx.__tabCalls.closeTab.length !== 1 || ctx.__tabCalls.closeTab[0] !== 'pvq-queue') throw new Error('FAIL(bs): cleanup did not closeTab')
-  console.log('smoke: apply OK (betterSidebar) — tab registered/opened, cleanup closes it')
+  if (ctx.__tabCalls.openTab.length !== 0) throw new Error('FAIL(bs): tab opened while queue is off')
+  if (ctx.__effects.length !== 0) throw new Error('FAIL(bs): unexpected ctx.effect')
+  console.log('smoke: apply OK (sidebar) — tab descriptor registered, not opened (queue off)')
 }
 
-// Scenario C: late migration — betterSidebar appears AFTER apply (load order).
-// The dock fallback must be fully disposed (no ghost panel) and the tab
-// registered in its place.
+// Scenario C: late migration — sidebar appears AFTER apply (load order).
+// float -> tab (float entry disposed, tab registered); then sidebar
+// disappears again -> tab closed, float fallback restored.
 {
   const ctx = makeCtx(false)
   plugin.apply(ctx)
-  const dock = ctx.__registered.find((r) => r.name === 'conversation.input.dock')
-  if (!dock) throw new Error('FAIL(migrate): dock not registered without betterSidebar')
-  const tabbs = {
+  const floatEntry = ctx.__registered.find((r) => r.name === 'shell.overlay')
+  if (!floatEntry) throw new Error('FAIL(migrate): floating sidebar not registered without a sidebar service')
+  ctx.__setBs({
     registerTab(d) { ctx.__tabCalls.registerTab.push(d) },
     openTab(s) { ctx.__tabCalls.openTab.push(s) },
     closeTab(id) { ctx.__tabCalls.closeTab.push(id) },
-  }
-  ctx.__setBs(tabbs)
+  })
   const fn = ctx.__intervalFns[0]
   if (typeof fn !== 'function') throw new Error('FAIL(migrate): poll interval not registered')
-  await fn() // refresh() (RPC unavailable -> caught) + checkTab() + notifyCheck()
-  if (!dock.disposed) throw new Error('FAIL(migrate): dock NOT disposed after migration (ghost panel above composer)')
+  await fn() // refresh() (RPC unavailable -> caught) + updatePanelMode() + notifyCheck()
+  if (!floatEntry.disposed) throw new Error('FAIL(migrate): float sidebar NOT disposed after sidebar appears')
   if (ctx.__tabCalls.registerTab.length !== 1) throw new Error('FAIL(migrate): tab not registered after migration')
-  if (ctx.__effects.length !== 1) throw new Error('FAIL(migrate): tab effect missing')
-  console.log('smoke: migration OK — dock disposed, tab registered')
+  ctx.__setBs(undefined)
+  await fn()
+  if (ctx.__tabCalls.closeTab.length !== 1 || ctx.__tabCalls.closeTab[0] !== 'pvq-queue') throw new Error('FAIL(migrate): tab not closed when sidebar disappears')
+  const floats = ctx.__registered.filter((r) => r.name === 'shell.overlay')
+  if (floats.length !== 2 || !floats[0].disposed || floats[1].disposed) throw new Error('FAIL(migrate): float fallback not re-registered cleanly')
+  console.log('smoke: migration OK — float -> tab -> float, entries disposed/closed cleanly')
 }
 
 console.log('smoke-bundle: ALL PASS')
