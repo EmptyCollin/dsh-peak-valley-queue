@@ -127,11 +127,26 @@ function createClientCore(ctx, call) {
   function stuckCheck() {
     const s = shared.current
     if (!s || !s.inflightTaskId || !s.inflightSince) return
-    if (s.agentStatus === 'idle' && Date.now() - s.inflightSince > 60 * 1000) {
+    if (s.agentStatus === 'idle' && Date.now() - s.inflightSince > 10 * 1000) {
       if (Date.now() - lastForceAt < 30 * 1000) return
       lastForceAt = Date.now()
       console.log('[pvq] client force-settle stuck inflight ' + s.inflightTaskId)
-      call('force-settle', { id: s.inflightTaskId }).then(refresh).catch(() => {})
+      call('force-settle', { id: s.inflightTaskId }).then((r) => {
+        if (r && r.settled) showForceNotice('已自动清理执行中但代理已空闲的任务（完成信号未到）')
+        refresh()
+      }).catch(() => {})
+    }
+  }
+  function showForceNotice(text) {
+    setUi({ forceNotice: text })
+    const timerSvc = ctx.get('timer')
+    const clear = () => setUi({ forceNotice: null })
+    if (timerSvc && typeof timerSvc.timeout === 'function') {
+      try { timerSvc.timeout(clear, 8000) } catch (e) { clear() }
+    } else if (typeof setTimeout === 'function') {
+      setTimeout(clear, 8000)
+    } else {
+      clear()
     }
   }
   const shared = { current: null }
@@ -502,6 +517,7 @@ function createClientCore(ctx, call) {
   }
   function PvqPanel(props) {
     const s = useShared()
+    const u = useUi()
     React.useEffect(() => { ensureSession(props.sessionId) }, [props.sessionId])
     const [showConfig, setShowConfig] = React.useState(true)
     const [expanded, setExpanded] = React.useState(true)
@@ -531,7 +547,10 @@ function createClientCore(ctx, call) {
     const onDelete = (id) => call('delete-task', { id }).then(refresh).catch(() => {})
     const onEdit = (id, text) => call('update-task', { id, text }).then(refresh).catch(() => {})
     const onMerge = (id) => call('merge-task', { id }).then(refresh).catch(() => {})
-    const onForce = (id) => call('force-settle', { id }).then(refresh).catch(() => {})
+    const onForce = (id) => call('force-settle', { id }).then((r) => {
+      if (r && r.settled) showForceNotice('已强制完成并移出队列')
+      refresh()
+    }).catch(() => {})
     const onContinue = () => call('continue-queue', {}).then(refresh).catch(() => {})
     const onToggle = () => setEnabled(!enabled)
     const onAdd = () => {
@@ -631,6 +650,7 @@ function createClientCore(ctx, call) {
       : React.createElement('div', { className: 'pvq-empty' }, '队列为空')) : null
     const diagLine = st.diag ? React.createElement('div', { className: 'pvq-diag', title: '完成信号计数：s=agent/status, e=turn/end, t=turn-stopping, w=watchdog' },
       'sig s=' + st.diag.statusEvents + ' e=' + st.diag.turnEndEvents + ' t=' + st.diag.turnStopping + ' w=' + st.diag.watchdogTicks + '｜agent=' + (st.agentStatus || '-')) : null
+    const notice = u && u.forceNotice ? React.createElement('div', { className: 'pvq-notice' }, u.forceNotice) : null
     return React.createElement('div', { className: 'pvq-panel' },
       React.createElement('div', { className: 'pvq-panel-header' },
         React.createElement('span', { className: 'pvq-panel-title' },
@@ -640,6 +660,7 @@ function createClientCore(ctx, call) {
       ),
       status,
       diagLine,
+      notice,
       configHeader,
       showConfig ? React.createElement(ConfigSection, null) : null,
       queueHeader,

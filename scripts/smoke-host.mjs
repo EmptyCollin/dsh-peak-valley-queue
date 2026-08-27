@@ -390,7 +390,7 @@ console.log('== smoke-host: stale idle right after dispatch is ignored (race fix
   ok(s.tasks.length === 1 && s.inflightTaskId !== null, 'running -> idle with claimed turn still tracked for settle')
 }
 
-console.log('== smoke-host: unclaimed task + idle beyond grace -> blocked interrupt ==')
+console.log('== smoke-host: unclaimed task + idle beyond grace -> completed (removed, not blocked) ==')
 {
   const h = makeHarness()
   await h.rpc('set-session', { sessionId: 'sid-1' })
@@ -405,7 +405,27 @@ console.log('== smoke-host: unclaimed task + idle beyond grace -> blocked interr
   await new Promise((r) => setTimeout(r, 1500))
   Date.now = realNow
   const s = await h.getState()
-  ok(s.paused === true && s.pausedReason === 'task-blocked' && s.tasks.length === 1 && s.tasks[0].status === 'interrupted', 'unclaimed task idle beyond grace -> blocked interrupt + pause')
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'idle beyond grace -> task REMOVED as completed (no blocked pause, no re-run loop)')
+}
+
+console.log('== smoke-host: isOurs id-match (loop stripped source.rpcId) ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // dispatch; the dispatched message now sits in the inbox
+  const dispatched = h.agent.inbox.items[0]
+  let s = await h.getState()
+  ok(s.tasks.length === 1 && s.inflightTaskId !== null, 'task inflight after immediate dispatch')
+  // the loop re-fires inserted for OUR message with source.rpcId STRIPPED —
+  // only the message id matches the inflight message -> must NOT re-queue
+  const stripped = { id: dispatched.id, role: 'user', content: [{ type: 'text', text: '任务一' }], source: { kind: 'user' } }
+  h.fire('agent/inbox/inserted', { agent: h.agent, message: stripped })
+  s = await h.getState()
+  ok(s.tasks.length === 1, 'own dispatched message with stripped source is NOT re-queued (id match)')
+  ok(h.agent.inbox.items.some((x) => x && x.id === dispatched.id), 'own dispatched message stays in inbox')
 }
 
 console.log('== smoke-host: completion via agent/turn-stopping (no turn/end, no idle) ==')

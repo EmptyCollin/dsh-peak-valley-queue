@@ -374,7 +374,7 @@ function createHostCore(ctx, io) {
     settleTimer = null
     if (!inflight) return
     if (source === 'idle' && lastAgentStatus !== 'idle') return // a new turn started meanwhile
-    settleInflight(inflight.turn === null ? 'blocked' : null, null, source)
+    settleInflight(null, null, source)
   }
   function scheduleSettle(source) {
     cancelSettleTimer()
@@ -430,7 +430,7 @@ function createHostCore(ctx, io) {
     diag.watchdogTicks++
     console.log('[pvq] watchdog: status=' + agent.status + ' last=' + lastAgentStatus + ' since=' + since + 'ms turn=' + inflight.turn + ' (task ' + inflight.taskId + ')')
     if (agent.status === 'idle' || lastAgentStatus === 'idle') {
-      settleInflight(inflight.turn === null ? 'blocked' : null, null, 'watchdog')
+      settleInflight(null, null, 'watchdog')
     }
   }
   ctx.on('agent/inbox/inserted', (...args) => {
@@ -441,7 +441,10 @@ function createHostCore(ctx, io) {
     const m = payload.message
     const src = m && m.source
     const isUser = m.role === 'user' && src && src.kind === 'user'
-    const isOurs = isUser && typeof src.rpcId === 'string' && src.rpcId.indexOf('pvq') === 0
+    const isOurs = isUser && (
+      (typeof src.rpcId === 'string' && src.rpcId.indexOf('pvq') === 0) ||
+      (!!inflight && m.id === inflight.messageId)
+    )
     const textOnly = Array.isArray(m.content) && m.content.length > 0 && m.content.every(b => b && b.type === 'text' && typeof b.text === 'string')
     if (!isUser || isOurs || !textOnly) return
     try {
