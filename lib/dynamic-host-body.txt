@@ -849,7 +849,8 @@ function createHostCore(ctx, io) {
     const text = typeof (args && args.text) === 'string' ? args.text.trim() : ''
     if (!text) return { ok: false, reason: 'empty' }
     if (!state.enabled) return { ok: false, reason: 'disabled' }
-    if (state.paused) return { ok: false, reason: 'paused' }
+    // paused is NOT a rejection: like intercepted chat input, manual adds
+    // queue and wait for 继续任务 (v10 rule: never silently drop input)
     const t = addTask(text)
     if (!t) return { ok: false, reason: 'empty' }
     maybeDispatch()

@@ -719,7 +719,6 @@ function createHostCore(ctx, io) {
     const text = typeof (args && args.text) === 'string' ? args.text.trim() : ''
     if (!text) return { ok: false, reason: 'empty' }
     if (!state.enabled) return { ok: false, reason: 'disabled' }
-    if (state.paused) return { ok: false, reason: 'paused' }
     const t = addTask(text)
     if (!t) return { ok: false, reason: 'empty' }
     maybeDispatch()

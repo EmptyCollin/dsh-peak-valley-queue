@@ -250,7 +250,7 @@ console.log('== smoke-host: add-task via UI RPC ==')
   ok(r2.ok === true && s.tasks.length === 1 && s.tasks[0].text === '手动任务', 'add-task enqueues trimmed text while enabled')
   const r3 = await h.rpc('add-task', { text: '' })
   ok(r3.ok === false, 'add-task rejects empty text')
-  // paused -> add-task rejected like intercepted input
+  // paused -> add-task QUEUES (v16: manual adds are never rejected while paused)
   const m1 = h.userMessage('m1', '任务一')
   h.insert(m1)
   h.intervals[0]()
@@ -258,7 +258,8 @@ console.log('== smoke-host: add-task via UI RPC ==')
   h.claim(dispatched, 1)
   h.endTurn(1, 'aborted', {})
   const r4 = await h.rpc('add-task', { text: '暂停时' })
-  ok(r4.ok === false && r4.reason === 'paused', 'add-task rejected while paused')
+  let s2 = await h.getState()
+  ok(r4.ok === true && s2.tasks.length === 3 && s2.tasks[2].text === '暂停时' && s2.tasks[2].status === 'pending' && s2.paused === true && s2.inflightTaskId === null, 'add-task while paused -> queued and waiting (not rejected, not dispatched)')
 }
 
 console.log('== smoke-host: interrupt pauses ==')

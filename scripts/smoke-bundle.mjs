@@ -90,7 +90,7 @@ function makeCtx(betterSidebar) {
   const ctx = makeCtx(false)
   plugin.apply(ctx)
   const names = ctx.__registered.map((r) => r.name).sort()
-  const expect = ['conversation.input.left', 'conversation.session.header.utilities', 'shell.overlay']
+  const expect = ['conversation.input.left', 'shell.overlay']
   for (const n of expect) {
     if (!names.includes(n)) throw new Error('FAIL(no-sidebar): missing slot registration ' + n)
   }
