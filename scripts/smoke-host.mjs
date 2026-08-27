@@ -285,6 +285,33 @@ console.log('== smoke-host: paused -> no dispatch even in valley ==')
   ok(s.paused === true && h.agent.followupCalls === 1, 'while paused the scheduler does not dispatch')
 }
 
+console.log('== smoke-host: merge-task + reorder-tasks ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.rpc('set-peak-windows', { windows: [] }) // no peak -> can dispatch anytime
+  await h.rpc('add-task', { text: '任务A' })
+  await h.rpc('add-task', { text: '任务B' })
+  await h.rpc('add-task', { text: '任务C' })
+  let s = await h.getState()
+  ok(s.tasks.length === 3, 'three tasks queued')
+  const r = await h.rpc('merge-task', { id: s.tasks[0].id })
+  s = await h.getState()
+  ok(r.ok === true && s.tasks.length === 2 && s.tasks[0].text === '任务A\n任务B' && s.tasks[1].text === '任务C', 'merge appends next text onto current and removes next')
+  const r2 = await h.rpc('merge-task', { id: s.tasks[1].id })
+  ok(r2.ok === false && r2.reason === 'no-next', 'last item merge rejected')
+  const ids = s.tasks.map(t => t.id).reverse()
+  await h.rpc('reorder-tasks', { ids })
+  s = await h.getState()
+  ok(s.tasks[0].text === '任务C' && s.tasks[1].text === '任务A\n任务B', 'reorder-tasks applies the given order')
+  h.intervals[0]()
+  const dispatched = h.agent.inbox.items[0]
+  h.claim(dispatched, 5)
+  const r3 = await h.rpc('merge-task', { id: s.tasks[0].id })
+  ok(r3.ok === false && r3.reason === 'busy', 'merge of the inflight task rejected')
+}
+
 console.log('== smoke-host: switch off -> input passes through ==')
 {
   const h = makeHarness()

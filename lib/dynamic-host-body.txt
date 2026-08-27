@@ -629,6 +629,24 @@ function createHostCore(ctx, io) {
     if (!t) return { ok: false, reason: 'empty' }
     return { ok: true, id: t.id }
   })
+  io.handle('merge-task', (args) => {
+    const id = args && args.id
+    const i = state.tasks.findIndex(t => t.id === id)
+    if (i < 0) return { ok: false, reason: 'not-found' }
+    if (state.inflightTaskId === id) return { ok: false, reason: 'busy' }
+    const next = state.tasks[i + 1]
+    if (!next) return { ok: false, reason: 'no-next' }
+    if (state.inflightTaskId === next.id) return { ok: false, reason: 'busy' }
+    const t = state.tasks[i]
+    t.text = t.text + '\n' + next.text
+    if (t.status === 'failed' || t.status === 'interrupted') {
+      t.status = 'pending'
+      t.error = null
+    }
+    state.tasks.splice(i + 1, 1)
+    scheduleSave()
+    return { ok: true }
+  })
   io.handle('update-task', (args) => {
     const id = args && args.id
     const text = typeof (args && args.text) === 'string' ? args.text.trim() : ''
