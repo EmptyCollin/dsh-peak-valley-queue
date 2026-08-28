@@ -38,17 +38,22 @@ A DeepSeek Harness plugin (Host + Client halves): the Host intercepts input into
 
 ## 安装 / Install
 
-本包自带 `dsh.bundle` 补丁（`cordis.patch.yml`），一条命令即可安装并自动加入 profile 的 bundle 层：
+支持从 GitHub 直接安装（公开仓库，需能访问 github.com；公开克隆无需登录，若本机 git 配置要求凭据则按 Git Credential Manager 授权即可）：
 
 ```bash
-dsh plugin --profile <profile名> add <本包路径>
+dsh plugin --profile web add github:EmptyCollin/dsh-peak-valley-queue github:EmptyCollin/dsh-todo-enhancer
 ```
 
-例如：`dsh plugin --profile web add D:\dsh-plugin\dsh-peak-valley-queue`
+**必须一条命令同时安装两个插件**：决策清单面板由独立的 `dsh-todo-enhancer` 提供，而 `dsh plugin` 只把**直接依赖**中声明 `dsh.bundle` 的包加入 bundle 层——只装 pvq 时 todo-enhancer 只会作为传递依赖被拉取、不会挂载，面板不会出现。
 
-- Host 半区：`lib/index.js`（注册 `/pvq/*` HTTP 路由）；Client 半区：`lib/client.bundle.js`（由 `lib/client.js` 经 `npm run build:client` 生成的模块加载器 bundle，产物已提交，安装无需构建）。
 - 安装后**重启 dsh 服务**（bundle 层在启动时加载），并**刷新浏览器页面**（重新拉取插件清单）。
-- 代码改动经 link 依赖**随重启生效**，无需重新 add。
+- 其他 profile 把 `web` 换成对应 profile 名。
+- 离线 / 尚未推送 GitHub 时，用本地路径安装（效果相同）：
+  ```bash
+  dsh plugin --profile web add D:\dsh-plugin\dsh-peak-valley-queue D:\dsh-plugin\dsh-todo-enhancer
+  ```
+- Host 半区：`lib/index.js`（注册 `/pvq/*` HTTP 路由）；Client 半区：`lib/client.bundle.js`（模块加载器 bundle，产物已提交、无 prepare 脚本，安装无需构建）。
+- 代码改动经 link 依赖随重启生效（本地方式）；GitHub 方式更新发布后重新 add 即可。
 - 开发期也可用动态方式（`cordis_define` / `cordis_run`）加载 `lib/dynamic-host-body.txt` / `lib/dynamic-client-body.txt`，无需重启；注意两种方式不要同时启用（会重复拦截）。
 
 ## 快速开始 / Quick start
