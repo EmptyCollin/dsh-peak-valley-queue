@@ -14,7 +14,7 @@ function createHostCore(ctx, io, opts) {
       sid,
       state: defaults(),
       inflight: null,
-      diag: { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0, assistantEvents: 0 },
+      diag: { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0, assistantEvents: 0, settleTrace: [] },
       lastFail: null,
       lastEventTurn: null,
       lastAgentStatus: null,
@@ -23,6 +23,19 @@ function createHostCore(ctx, io, opts) {
       deferScheduled: false,
       loaded: false,
     }
+  }
+  function diagTrace(b, kind, detail) {
+    if (!b) return
+    const t = b.diag.settleTrace
+    if (!Array.isArray(t)) return
+    t.push({
+      at: Date.now(),
+      kind,
+      detail,
+      inflight: b.inflight ? { taskId: b.inflight.taskId, turn: b.inflight.turn, msgId: b.inflight.messageId } : null,
+      inflightTaskId: b.state ? b.state.inflightTaskId : null,
+    })
+    if (t.length > 80) t.splice(0, t.length - 80)
   }
   function bucketFor(sid) {
     if (!sid) return null
@@ -134,6 +147,7 @@ function createHostCore(ctx, io, opts) {
     if (!sid) return
     const b = bucketFor(sid)
     try {
+      try { await writeChain } catch (e) {}
       let data = null
       if (fs()) {
         const spec = stateFileSpec(sid)
@@ -181,6 +195,7 @@ function createHostCore(ctx, io, opts) {
         inflightTaskId: null,
       }
       b.loaded = true
+      diagTrace(b, 'load', { enabled: b.state.enabled, taskCount: b.state.tasks.length, downgraded: tasks.some(t => t.status === 'interrupted' && t.error === '服务重启，任务未完成') })
       if (data.inflightTaskId || tasks.some(t => t.status === 'interrupted' && t.error === '服务重启，任务未完成')) scheduleSave(b)
     } catch (e) {
       console.error('[pvq] load failed (' + sid + '):', e)
@@ -378,6 +393,7 @@ function createHostCore(ctx, io, opts) {
     }
     b.state.inflightTaskId = task.id
     scheduleSave(b)
+    diagTrace(b, 'dispatch', { task: task.id, msgId: messageId, agent: agent.id })
     try {
       agent.followup({
         id: messageId,
@@ -529,6 +545,7 @@ function createHostCore(ctx, io, opts) {
     b.inflight = null
     b.state.inflightTaskId = null
     const task = current.task
+    diagTrace(b, 'settle', { source: source || 'turn/end', reasonKind: reasonKind || null, task: task.id, sawReply: current.sawReply, sawTodo: current.sawTodo })
     if (reasonKind === 'error' && !current.sawReply) {
       const detail = reasonObj && reasonObj.error ? ((reasonObj.error.message) || String(reasonObj.error)) : '任务执行出错，队列已暂停'
       if (isReentrancyError(detail)) {
@@ -588,6 +605,7 @@ function createHostCore(ctx, io, opts) {
     const since = Date.now() - (b.inflight.dispatchedAt || 0)
     if (since < IDLE_GRACE_MS) return
     b.diag.watchdogTicks++
+    diagTrace(b, 'watchdog', { since, agentStatus: agent.status, lastAgentStatus: b.lastAgentStatus })
     if (agent.status === 'idle' || b.lastAgentStatus === 'idle') {
       settleInflight(b, null, null, 'watchdog')
     }
@@ -672,6 +690,7 @@ function createHostCore(ctx, io, opts) {
     if (payload.agent.id !== b.inflight.agentId) return
     if (b.inflight.turn === null) {
       b.inflight.turn = payload.turn
+      diagTrace(b, 'claimed', { turn: payload.turn, msgId: payload.message && payload.message.id })
     }
   })
   ctx.on('agent/status', (...args) => {
@@ -681,6 +700,7 @@ function createHostCore(ctx, io, opts) {
     if (!b) return
     b.diag.statusEvents++
     b.lastAgentStatus = payload.status
+    diagTrace(b, 'status', { status: payload.status, since: b.inflight ? Date.now() - (b.inflight.dispatchedAt || 0) : null })
     if (payload.status === 'running') {
       cancelSettleTimer(b)
       return
@@ -698,6 +718,7 @@ function createHostCore(ctx, io, opts) {
     if (!b || !b.inflight) return
     if (payload.agent.id !== b.inflight.agentId) return
     b.diag.turnStopping++
+    diagTrace(b, 'turn-stopping', { turn: payload.turn, inflightTurn: b.inflight.turn })
     if (payload.turn === b.inflight.turn) {
       scheduleSettle(b, 'turn-stopping')
     }
@@ -712,8 +733,9 @@ function createHostCore(ctx, io, opts) {
       b.diag.turnEndEvents++
       b.lastEventTurn = event.data.turn
       const turnMatch = b.inflight.turn === null || event.data.turn == null || event.data.turn === b.inflight.turn
+      const reason = event.data.reason
+      diagTrace(b, 'turn/end', { turn: event.data.turn, reason: reason && reason.kind, inflightTurn: b.inflight.turn, turnMatch })
       if (turnMatch) {
-        const reason = event.data.reason
         settleInflight(b, reason && reason.kind, reason)
       }
     } else if (event.type === 'assistant/message') {
@@ -724,6 +746,7 @@ function createHostCore(ctx, io, opts) {
         b.inflight.sawTodo = true
         b.inflight.todoText = extractText(event.data.message)
       }
+      diagTrace(b, 'assistant', { turn: event.data.turn, sawTodo: b.inflight.sawTodo })
       if (b.state.strictMode) {
         const text = extractText(event.data.message)
         if (text.indexOf('__TASK_DONE__') >= 0) b.inflight.markerOk = true
@@ -754,8 +777,10 @@ function createHostCore(ctx, io, opts) {
     const id = args && typeof args.sessionId === 'string' ? args.sessionId : null
     if (!id) return { ok: true, adopted: null }
     lastSid = id
+    const existed = buckets.has(id)
     const b = bucketFor(id)
-    await loadState(id)
+    if (!existed || !b.inflight) await loadState(id)
+    diagTrace(b, 'set-session', { existed, loaded: !existed || !b.inflight })
     sweepStaleInbox(b)
     return { ok: true, adopted: b ? b.sid : id }
   })
@@ -802,7 +827,7 @@ function createHostCore(ctx, io, opts) {
       inflightSince: b.inflight ? b.inflight.dispatchedAt : null,
       agentFound: !!agent,
       agentStatus: agent ? agent.status : null,
-      diag: { statusEvents: b.diag.statusEvents, turnEndEvents: b.diag.turnEndEvents, turnStopping: b.diag.turnStopping, watchdogTicks: b.diag.watchdogTicks, assistantEvents: b.diag.assistantEvents },
+      diag: { statusEvents: b.diag.statusEvents, turnEndEvents: b.diag.turnEndEvents, turnStopping: b.diag.turnStopping, watchdogTicks: b.diag.watchdogTicks, assistantEvents: b.diag.assistantEvents, settleTrace: b.diag.settleTrace },
       lastFail: b.lastFail,
       tasks: b.state.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null, trace: Array.isArray(t.trace) ? t.trace.map(x => ({ role: x.role, text: x.text })) : [] })),
       period: {

@@ -1016,6 +1016,47 @@ console.log('== smoke-host: global sweep covers agents without a bucket (boot ba
   ok(s === null || s.tasks.length === 0, 'nothing queued for an unregistered session')
 }
 
+console.log('== smoke-host: re-set-session does NOT reset a live inflight bucket (no resurrection/downgrade) ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // interception -> immediate dispatch (inflight)
+  let s = await h.getState()
+  ok(s.inflightTaskId !== null && s.tasks.length === 1 && s.tasks[0].status === 'running', 'task inflight after dispatch')
+  // The client re-registers the session on every page refresh. While a task is
+  // live this must NOT reload the file (which may still hold the pre-settle
+  // state) — otherwise the running task gets resurrected/downgraded.
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  s = await h.getState()
+  ok(s.inflightTaskId !== null && s.tasks.length === 1 && s.tasks[0].status === 'running' && !s.paused && !s.tasks[0].error,
+    're-set-session preserves the live inflight task (no reset, no 服务重启 downgrade)')
+  ok(h.agent.followupCalls === 1, 'no re-dispatch after re-registration')
+  // ...and the turn still completes and removes the task afterwards
+  h.claim(h.agent.inbox.items[0], 99)
+  h.endTurn(99, 'completed', {})
+  s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'completed turn still settles and removes the task after re-registration')
+}
+
+console.log('== smoke-host: completion signals are recorded in the settleTrace diagnostic ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.claim(h.agent.inbox.items[0], 7)
+  h.endTurn(7, 'completed', {})
+  const s = await h.getState()
+  const kinds = (s.diag && s.diag.settleTrace ? s.diag.settleTrace.map(t => t.kind) : [])
+  ok(kinds.indexOf('dispatch') >= 0 && kinds.indexOf('claimed') >= 0 && kinds.indexOf('turn/end') >= 0 && kinds.indexOf('settle') >= 0,
+    'settleTrace records dispatch/claimed/turn-end/settle for a completed task')
+}
+
 console.log('')
 if (failures > 0) {
   console.error('smoke-host: ' + failures + '/' + checks + ' checks FAILED')

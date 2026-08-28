@@ -37,7 +37,7 @@ function createHostCore(ctx, io, opts) {
       sid,
       state: defaults(),
       inflight: null,
-      diag: { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0, assistantEvents: 0 },
+      diag: { statusEvents: 0, turnEndEvents: 0, turnStopping: 0, watchdogTicks: 0, assistantEvents: 0, settleTrace: [] },
       lastFail: null,
       lastEventTurn: null,
       lastAgentStatus: null,
@@ -46,6 +46,23 @@ function createHostCore(ctx, io, opts) {
       deferScheduled: false,
       loaded: false,
     }
+  }
+  // Settle-diagnostics ring buffer: records every completion-relevant event the
+  // host observes (dispatch/claim/turn/end/status/watchdog/settle/load) with the
+  // live inflight state at that moment. Exposed via get-state.diag.settleTrace
+  // so a missed completion can be pinned to the exact missing signal.
+  function diagTrace(b, kind, detail) {
+    if (!b) return
+    const t = b.diag.settleTrace
+    if (!Array.isArray(t)) return
+    t.push({
+      at: Date.now(),
+      kind,
+      detail,
+      inflight: b.inflight ? { taskId: b.inflight.taskId, turn: b.inflight.turn, msgId: b.inflight.messageId } : null,
+      inflightTaskId: b.state ? b.state.inflightTaskId : null,
+    })
+    if (t.length > 80) t.splice(0, t.length - 80)
   }
   function bucketFor(sid) {
     if (!sid) return null
@@ -172,6 +189,11 @@ function createHostCore(ctx, io, opts) {
     if (!sid) return
     const b = bucketFor(sid)
     try {
+      // Flush any in-memory mutations that are still queued for persistence
+      // (e.g. a completion settle's removal) BEFORE reading the file back —
+      // otherwise the file may still hold a task the live bucket already
+      // removed, and the reload would resurrect it.
+      try { await writeChain } catch (e) {}
       let data = null
       if (fs()) {
         const spec = stateFileSpec(sid)
@@ -233,6 +255,7 @@ function createHostCore(ctx, io, opts) {
         inflightTaskId: null,
       }
       b.loaded = true
+      diagTrace(b, 'load', { enabled: b.state.enabled, taskCount: b.state.tasks.length, downgraded: tasks.some(t => t.status === 'interrupted' && t.error === '服务重启，任务未完成') })
       // Persist the downgrade so a stale 'confirming'/'running' file entry
       // cannot re-hijack the next restart either.
       if (data.inflightTaskId || tasks.some(t => t.status === 'interrupted' && t.error === '服务重启，任务未完成')) scheduleSave(b)
@@ -447,6 +470,7 @@ function createHostCore(ctx, io, opts) {
     }
     b.state.inflightTaskId = task.id
     scheduleSave(b)
+    diagTrace(b, 'dispatch', { task: task.id, msgId: messageId, agent: agent.id })
     try {
       agent.followup({
         id: messageId,
@@ -649,6 +673,7 @@ function createHostCore(ctx, io, opts) {
     b.inflight = null
     b.state.inflightTaskId = null
     const task = current.task
+    diagTrace(b, 'settle', { source: source || 'turn/end', reasonKind: reasonKind || null, task: task.id, sawReply: current.sawReply, sawTodo: current.sawTodo })
     // Fail only when the turn errored AND produced NO assistant reply — a
     // reply IS the completed output, and this runner delivers turn/end 'error'
     // for turns that answered fine (or errors after the answer), which must
@@ -722,6 +747,7 @@ function createHostCore(ctx, io, opts) {
     b.diag.watchdogTicks++
     // agent.status may not be a live readable property on the registry object;
     // lastAgentStatus (from agent/status events) is the reliable idle signal.
+    diagTrace(b, 'watchdog', { since, agentStatus: agent.status, lastAgentStatus: b.lastAgentStatus })
     if (agent.status === 'idle' || b.lastAgentStatus === 'idle') {
       // Same rule as the idle backstop: idle means done — remove, never block.
       settleInflight(b, null, null, 'watchdog')
@@ -847,6 +873,7 @@ function createHostCore(ctx, io, opts) {
     // intercepted), so any claim on this agent records its turn.
     if (b.inflight.turn === null) {
       b.inflight.turn = payload.turn
+      diagTrace(b, 'claimed', { turn: payload.turn, msgId: payload.message && payload.message.id })
     }
   })
   ctx.on('agent/status', (...args) => {
@@ -856,6 +883,7 @@ function createHostCore(ctx, io, opts) {
     if (!b) return
     b.diag.statusEvents++
     b.lastAgentStatus = payload.status
+    diagTrace(b, 'status', { status: payload.status, since: b.inflight ? Date.now() - (b.inflight.dispatchedAt || 0) : null })
     if (payload.status === 'running') {
       // a new turn started: drop any pending idle settle from the old turn
       cancelSettleTimer(b)
@@ -882,6 +910,7 @@ function createHostCore(ctx, io, opts) {
     if (!b || !b.inflight) return
     if (payload.agent.id !== b.inflight.agentId) return
     b.diag.turnStopping++
+    diagTrace(b, 'turn-stopping', { turn: payload.turn, inflightTurn: b.inflight.turn })
     if (payload.turn === b.inflight.turn) {
       scheduleSettle(b, 'turn-stopping')
     }
@@ -900,8 +929,9 @@ function createHostCore(ctx, io, opts) {
       // either side unknown. We are the only inflight on this agent, and the
       // agent is idle when we dispatch, so a turn/end in our window is ours.
       const turnMatch = b.inflight.turn === null || event.data.turn == null || event.data.turn === b.inflight.turn
+      const reason = event.data.reason
+      diagTrace(b, 'turn/end', { turn: event.data.turn, reason: reason && reason.kind, inflightTurn: b.inflight.turn, turnMatch })
       if (turnMatch) {
-        const reason = event.data.reason
         settleInflight(b, reason && reason.kind, reason)
       }
     } else if (event.type === 'assistant/message') {
@@ -918,6 +948,7 @@ function createHostCore(ctx, io, opts) {
         b.inflight.sawTodo = true
         b.inflight.todoText = extractText(event.data.message)
       }
+      diagTrace(b, 'assistant', { turn: event.data.turn, sawTodo: b.inflight.sawTodo })
       if (b.state.strictMode) {
         const text = extractText(event.data.message)
         if (text.indexOf('__TASK_DONE__') >= 0) b.inflight.markerOk = true
@@ -955,8 +986,15 @@ function createHostCore(ctx, io, opts) {
     const id = args && typeof args.sessionId === 'string' ? args.sessionId : null
     if (!id) return { ok: true, adopted: null }
     lastSid = id
+    const existed = buckets.has(id)
     const b = bucketFor(id)
-    await loadState(id)
+    // A LIVE bucket must never be reset from disk mid-flight: the client
+    // re-registers on every page refresh, and reloading would (a) resurrect a
+    // task whose completion settle hasn't been flushed to the file yet and
+    // (b) mislabel a genuinely running task as "服务重启，任务未完成". Only a
+    // fresh bucket (new host boot / new session) or an idle one loads.
+    if (!existed || !b.inflight) await loadState(id)
+    diagTrace(b, 'set-session', { existed, loaded: !existed || !b.inflight })
     // After a restart the agent inbox may already hold rehydrated pvq-
     // leftovers from the previous process — sweep them so the loop never
     // auto-sends a task the user did not re-enable.
@@ -1012,7 +1050,7 @@ function createHostCore(ctx, io, opts) {
       inflightSince: b.inflight ? b.inflight.dispatchedAt : null,
       agentFound: !!agent,
       agentStatus: agent ? agent.status : null,
-      diag: { statusEvents: b.diag.statusEvents, turnEndEvents: b.diag.turnEndEvents, turnStopping: b.diag.turnStopping, watchdogTicks: b.diag.watchdogTicks, assistantEvents: b.diag.assistantEvents },
+      diag: { statusEvents: b.diag.statusEvents, turnEndEvents: b.diag.turnEndEvents, turnStopping: b.diag.turnStopping, watchdogTicks: b.diag.watchdogTicks, assistantEvents: b.diag.assistantEvents, settleTrace: b.diag.settleTrace },
       lastFail: b.lastFail,
       tasks: b.state.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null, trace: Array.isArray(t.trace) ? t.trace.map(x => ({ role: x.role, text: x.text })) : [] })),
       period: {
