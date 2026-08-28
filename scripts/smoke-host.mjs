@@ -771,7 +771,9 @@ console.log('== smoke-host: reply with dsh-todo marker -> task HELD as confirmin
   h.endTurn(91, 'completed', {})
   const s = await h.getState()
   ok(s.tasks.length === 1 && s.tasks[0].status === 'confirming' && s.paused === true && s.pausedReason === 'task-confirming', 'todo-marker reply -> task HELD as confirming + queue paused (not completed)')
-  ok(Array.isArray(s.tasks[0].trace) && s.tasks[0].trace.length === 1 && s.tasks[0].trace[0].role === 'assistant' && s.tasks[0].trace[0].text.indexOf('dsh-todo:start') >= 0, 'agent question recorded in the execution trace')
+  ok(Array.isArray(s.tasks[0].trace) && s.tasks[0].trace.length === 1 && s.tasks[0].trace[0].role === 'assistant', 'agent question recorded in the execution trace')
+  ok(s.tasks[0].trace[0].text.indexOf('dsh-todo:start') < 0 && s.tasks[0].trace[0].text.indexOf('- [ ]') < 0, 'trace question has marker lines + checkbox prefixes stripped')
+  ok(s.tasks[0].trace[0].text.indexOf('请确认方案') >= 0 && s.tasks[0].trace[0].text.indexOf('方案一') >= 0 && s.tasks[0].trace[0].text.indexOf('方案二') >= 0, 'trace keeps the title line and the clean list items')
 }
 
 console.log('== smoke-host: confirming task is NOT auto-run by continue; a pending follow-up dispatches ==')
@@ -812,13 +814,33 @@ console.log('== smoke-host: confirmation input merges into the held confirming t
   s = await h.getState()
   ok(s.tasks.length === 1 && s.paused === false, 'confirmation did NOT create a new task; pause cleared')
   ok(s.inflightTaskId !== null && s.tasks[0].status === 'running' && s.tasks[0].text.indexOf('[用户确认]') < 0, 'task text stays original (confirmation NOT mixed into it)')
-  ok(Array.isArray(s.tasks[0].trace) && s.tasks[0].trace.length === 2 && s.tasks[0].trace[0].role === 'assistant' && s.tasks[0].trace[0].text.indexOf('dsh-todo:start') >= 0 && s.tasks[0].trace[1].role === 'user' && s.tasks[0].trace[1].text === '我选方案A', 'Q&A round recorded in the execution trace (agent question + user answer)')
+  ok(Array.isArray(s.tasks[0].trace) && s.tasks[0].trace.length === 2 && s.tasks[0].trace[0].role === 'assistant' && s.tasks[0].trace[0].text.indexOf('dsh-todo:start') < 0 && s.tasks[0].trace[0].text.indexOf('方案A') >= 0 && s.tasks[0].trace[1].role === 'user' && s.tasks[0].trace[1].text === '我选方案A', 'Q&A round recorded in the execution trace (cleaned question + user answer)')
   ok(h.agent.inbox.items.some(x => x.id === 'm2'), 'the confirmation message stays in the inbox (visible in chat)')
   // the agent answers the confirmation directly; the turn completes the task
   h.claim(m2, 94)
   h.endTurn(94, 'completed', {})
   s = await h.getState()
   ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'task completed and removed after the confirmation turn')
+}
+
+console.log('== smoke-host: panel-composed confirmation answer has its wrapper stripped in the trace ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.claim(h.agent.inbox.items[0], 95)
+  h.fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'assistant/message', data: { turn: 95, message: { content: [{ type: 'text', text: '选择：\n<!-- dsh-todo:start -->\n- [ ] 方案A\n- [ ] 方案B\n<!-- dsh-todo:end -->' }] } } })
+  h.endTurn(95, 'completed', {})
+  // the todo panel composes the answer as 关于"标题"，我决定执行以下内容：N. 条目
+  const m2 = h.userMessage('m2', '关于“选择”，我决定执行以下内容：\n1. 方案A')
+  h.insert(m2)
+  const s = await h.getState()
+  ok(Array.isArray(s.tasks[0].trace) && s.tasks[0].trace.length === 2 && s.tasks[0].trace[1].role === 'user', 'user answer recorded in the trace')
+  ok(s.tasks[0].trace[1].text.indexOf('我决定执行以下内容') < 0 && s.tasks[0].trace[1].text.indexOf('关于') < 0, 'panel wrapper stripped from the trace answer')
+  ok(s.tasks[0].trace[1].text.indexOf('方案A') >= 0, 'chosen item kept in the trace answer')
 }
 
 console.log('== smoke-host: reload-state re-reads the session file (no crash, bucket kept) ==')

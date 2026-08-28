@@ -119,6 +119,40 @@ function createHostCore(ctx, io, opts) {
     if (!msg || !Array.isArray(msg.content)) return ''
     return msg.content.filter(b => b && b.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
   }
+  function cleanAssistantTodo(text) {
+    if (typeof text !== 'string') return text
+    const lines = text.split('\n')
+    const out = []
+    let inBlock = false
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trim()
+      if (/^<!--\s*dsh-todo:start\s*-->$/.test(t)) {
+        let j = i - 1
+        while (j >= 0) {
+          const up = lines[j].trim()
+          if (up === '') { j--; continue }
+          if (/^<!--\s*dsh-todo:(start|end)\s*-->$/.test(up)) break
+          out.push(up.replace(/[：:]\s*$/, ''))
+          break
+        }
+        inBlock = true
+        continue
+      }
+      if (/^<!--\s*dsh-todo:end\s*-->$/.test(t)) { inBlock = false; continue }
+      if (inBlock) {
+        const clean = t.replace(/^[-*+]\s*\[[ xX]\]\s*/, '').replace(/^[-*+]\s+/, '').replace(/^\d+[.)]\s+/, '').trim()
+        if (clean) out.push(clean)
+      }
+    }
+    return out.join('\n')
+  }
+  function cleanUserAnswer(text) {
+    if (typeof text !== 'string') return text
+    return String(text)
+      .replace(/^关于[\s\S]*?，我决定执行以下内容[：:]\s*/, '')
+      .replace(/^我决定执行以下内容[：:]\s*/, '')
+      .trim()
+  }
   function queueDirSpec() {
     if (opts && opts.storeBase) {
       return { base: opts.storeBase, dir: 'peak-valley-queue' }
@@ -573,7 +607,7 @@ function createHostCore(ctx, io, opts) {
       current.task.error = '等待用户确认（决策清单）'
       reinsertTask(b, current.task, current.index)
       if (!Array.isArray(current.task.trace)) current.task.trace = []
-      if (current.todoText) current.task.trace.push({ role: 'assistant', text: current.todoText })
+      if (current.todoText) current.task.trace.push({ role: 'assistant', text: cleanAssistantTodo(current.todoText) })
       setPaused(b, 'task-confirming')
       console.log('[pvq] settle ' + current.task.id + ' HOLD (confirming)')
       return
@@ -647,7 +681,7 @@ function createHostCore(ctx, io, opts) {
     const confirmTask = b.state.tasks.find(t => t.status === 'confirming')
     if (confirmTask && b.state.paused && b.state.pausedReason === 'task-confirming') {
       if (!Array.isArray(confirmTask.trace)) confirmTask.trace = []
-      confirmTask.trace.push({ role: 'user', text: extractText(m) })
+      confirmTask.trace.push({ role: 'user', text: cleanUserAnswer(extractText(m)) })
       confirmTask.status = 'running'
       confirmTask.error = null
       b.state.paused = false
