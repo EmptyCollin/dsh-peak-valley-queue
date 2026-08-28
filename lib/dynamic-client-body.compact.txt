@@ -50,6 +50,7 @@ function createClientCore(ctx, hostCall) {
 .pvq-row:hover{border-color:var(--dsw-alias-border-l1,#bbb)}
 .pvq-row.failed{border-color:var(--dsw-alias-state-error-primary,#e5484d)}
 .pvq-row.interrupted{border-color:var(--dsw-alias-state-warn-primary,#f0a020)}
+.pvq-row.confirming{border-color:var(--dsw-alias-state-warn-primary,#f0a020)}
 .pvq-row.running{border-color:var(--dsw-alias-state-warn-primary,#f0a020)}
 .pvq-row.dragging{opacity:.5;pointer-events:none}
 .pvq-row-top{display:flex;align-items:center;gap:6px}
@@ -105,6 +106,7 @@ function createClientCore(ctx, hostCall) {
     'task-failed': '任务执行失败',
     'task-interrupted': '任务被打断',
     'task-blocked': '任务阻塞超时',
+    'task-confirming': '等待用户确认',
   }
   function fireNotify(s) {
     if (!s || !s.notifyEnabled) return
@@ -312,6 +314,7 @@ function createClientCore(ctx, hostCall) {
     const [draft, setDraft] = React.useState(task.text)
     const failed = task.status === 'failed'
     const interrupted = task.status === 'interrupted'
+    const confirming = task.status === 'confirming'
     const running = task.status === 'running' || inflight
     const longText = !editing && task.text.length > TEXT_CLAMP
     const save = () => {
@@ -321,7 +324,7 @@ function createClientCore(ctx, hostCall) {
       setExpanded(false) // re-measure the new content
     }
     const common = {
-      className: 'pvq-row' + (failed ? ' failed' : '') + (interrupted ? ' interrupted' : '') + (running ? ' running' : '') + (dragging ? ' dragging' : ''),
+      className: 'pvq-row' + (failed ? ' failed' : '') + (interrupted ? ' interrupted' : '') + (confirming ? ' confirming' : '') + (running ? ' running' : '') + (dragging ? ' dragging' : ''),
       'data-pvq-id': task.id,
     }
     if (editing) {
@@ -353,6 +356,7 @@ function createClientCore(ctx, hostCall) {
         }, '⠿'),
         React.createElement('span', { className: 'pvq-idx' }, String(index + 1)),
         running ? React.createElement('span', { className: 'pvq-running' }, '执行中…') : null,
+        confirming ? React.createElement('span', { className: 'pvq-warn', title: task.error || '待确认' }, '待确认') : null,
         interrupted ? React.createElement('span', { className: 'pvq-warn', title: task.error || '被打断' }, '打断') : null,
         failed ? React.createElement('span', { className: 'pvq-err', title: task.error || '执行失败' }, '失败') : null,
       ),

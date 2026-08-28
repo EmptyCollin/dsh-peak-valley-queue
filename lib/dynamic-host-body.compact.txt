@@ -147,7 +147,7 @@ function createHostCore(ctx, io, opts) {
             id: t.id,
             text: t.text,
             createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
-            status: t.status === 'failed' ? 'failed' : (t.status === 'interrupted' ? 'interrupted' : 'pending'),
+            status: t.status === 'failed' ? 'failed' : (t.status === 'interrupted' ? 'interrupted' : (t.status === 'confirming' ? 'confirming' : 'pending')),
             error: typeof t.error === 'string' ? t.error : null,
           }))
         : []
@@ -354,6 +354,7 @@ function createHostCore(ctx, io, opts) {
       turn: null,
       errorSeen: false,
       sawReply: false,
+      sawTodo: false,
       markerOk: !b.state.strictMode,
       markerNeedMore: false,
       task,
@@ -408,6 +409,9 @@ function createHostCore(ctx, io, opts) {
   }
   function isReentrancyError(msg) {
     return typeof msg === 'string' && (msg.indexOf('reenter') >= 0 || msg.indexOf('another append') >= 0)
+  }
+  function hasTodoMarker(text) {
+    return typeof text === 'string' && text.indexOf('<!-- dsh-todo:start -->') >= 0
   }
   function deferDispatch(b, ms) {
     if (!b) return
@@ -495,6 +499,14 @@ function createHostCore(ctx, io, opts) {
       console.log('[pvq] settle ' + task.id + ' FAIL (source=' + (source || 'turn/end') + ', sawReply=' + current.sawReply + ')')
       return
     }
+    if (current.sawTodo) {
+      current.task.status = 'confirming'
+      current.task.error = '等待用户确认（决策清单）'
+      reinsertTask(b, current.task, current.index)
+      setPaused(b, 'task-confirming')
+      console.log('[pvq] settle ' + current.task.id + ' HOLD (confirming)')
+      return
+    }
     if (reasonKind === 'aborted' || reasonKind === 'max-tokens' || reasonKind === 'blocked' || (b.state.strictMode && !current.markerOk)) {
       let note
       if (b.state.strictMode && !current.markerOk) note = current.markerNeedMore ? '模型请求补充信息/确认（__TASK_NEED_MORE__）' : '未检测到完成标志（__TASK_DONE__）'
@@ -534,6 +546,7 @@ function createHostCore(ctx, io, opts) {
     const m = payload.message
     if (m && m.role === 'assistant' && b.inflight) {
       b.inflight.sawReply = true
+      if (hasTodoMarker(extractText(m))) b.inflight.sawTodo = true
       return
     }
     if (!b.state.enabled) return
@@ -617,6 +630,7 @@ function createHostCore(ctx, io, opts) {
       b.diag.assistantEvents++
       if (b.inflight.turn === null && typeof event.data.turn === 'number') b.inflight.turn = event.data.turn
       b.inflight.sawReply = true
+      if (hasTodoMarker(extractText(event.data.message))) b.inflight.sawTodo = true
       if (b.state.strictMode) {
         const text = extractText(event.data.message)
         if (text.indexOf('__TASK_DONE__') >= 0) b.inflight.markerOk = true
@@ -831,7 +845,7 @@ function createHostCore(ctx, io, opts) {
     if (b.state.inflightTaskId === next.id) return { ok: false, reason: 'busy' }
     const t = b.state.tasks[i]
     t.text = t.text + '\n' + next.text
-    if (t.status === 'failed' || t.status === 'interrupted') {
+    if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'confirming') {
       t.status = 'pending'
       t.error = null
     }
@@ -850,7 +864,7 @@ function createHostCore(ctx, io, opts) {
     const t = b.state.tasks.find(x => x.id === id)
     if (!t) return { ok: false, reason: 'not-found' }
     t.text = text
-    if (t.status === 'failed' || t.status === 'interrupted') {
+    if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'confirming') {
       t.status = 'pending'
       t.error = null
     }
@@ -893,7 +907,7 @@ function createHostCore(ctx, io, opts) {
     const t = b.state.tasks.find(x => x.id === id)
     if (!t) return { ok: false, reason: 'not-found' }
     if (b.inflight) return { ok: false, reason: 'busy' }
-    if (t.status === 'failed' || t.status === 'interrupted') {
+    if (t.status === 'failed' || t.status === 'interrupted' || t.status === 'confirming') {
       t.status = 'pending'
       t.error = null
     }

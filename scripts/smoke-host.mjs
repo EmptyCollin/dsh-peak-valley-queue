@@ -705,6 +705,40 @@ console.log('== smoke-host: per-session queues are independent (multi-workspace)
   ok(s1.tasks.length === 0 && s1.inflightTaskId === null, 'session-1 queue stays empty (no cross-talk between sessions)')
 }
 
+console.log('== smoke-host: reply with dsh-todo marker -> task HELD as confirming, not completed ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.claim(h.agent.inbox.items[0], 91)
+  h.fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'assistant/message', data: { turn: 91, message: { content: [{ type: 'text', text: '请确认方案：\n<!-- dsh-todo:start -->\n- [ ] 方案一\n- [ ] 方案二\n<!-- dsh-todo:end -->' }] } } })
+  h.endTurn(91, 'completed', {})
+  const s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'confirming' && s.paused === true && s.pausedReason === 'task-confirming', 'todo-marker reply -> task HELD as confirming + queue paused (not completed)')
+}
+
+console.log('== smoke-host: confirming task is NOT auto-run by continue; a pending follow-up dispatches ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.claim(h.agent.inbox.items[0], 92)
+  h.fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'assistant/message', data: { turn: 92, message: { content: [{ type: 'text', text: '<!-- dsh-todo:start -->\n- [ ] 选择\n<!-- dsh-todo:end -->' }] } } })
+  h.endTurn(92, 'completed', {})
+  let s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'confirming' && s.paused === true, 'confirming hold active')
+  await h.rpc('add-task', { text: '后续任务' }) // paused -> queued and waiting (v16)
+  await h.rpc('continue-queue', {})
+  s = await h.getState()
+  ok(s.paused === false && s.tasks.length === 2 && s.tasks[0].status === 'confirming' && s.tasks[1].status === 'running', 'continue clears pause; confirming task NOT re-dispatched; pending follow-up dispatched instead')
+}
+
 console.log('== smoke-host: force-settle last-resort cleanup ==')
 {
   const h = makeHarness()
