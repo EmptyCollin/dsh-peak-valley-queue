@@ -721,6 +721,7 @@ console.log('== smoke-host: reply with dsh-todo marker -> task HELD as confirmin
   h.endTurn(91, 'completed', {})
   const s = await h.getState()
   ok(s.tasks.length === 1 && s.tasks[0].status === 'confirming' && s.paused === true && s.pausedReason === 'task-confirming', 'todo-marker reply -> task HELD as confirming + queue paused (not completed)')
+  ok(Array.isArray(s.tasks[0].trace) && s.tasks[0].trace.length === 1 && s.tasks[0].trace[0].role === 'assistant' && s.tasks[0].trace[0].text.indexOf('dsh-todo:start') >= 0, 'agent question recorded in the execution trace')
 }
 
 console.log('== smoke-host: confirming task is NOT auto-run by continue; a pending follow-up dispatches ==')
@@ -760,7 +761,8 @@ console.log('== smoke-host: confirmation input merges into the held confirming t
   h.insert(m2)
   s = await h.getState()
   ok(s.tasks.length === 1 && s.paused === false, 'confirmation did NOT create a new task; pause cleared')
-  ok(s.inflightTaskId !== null && s.tasks[0].status === 'running' && s.tasks[0].text.indexOf('[用户确认] 我选方案A') >= 0, 'confirmation merged into the same task and it is tracked as running')
+  ok(s.inflightTaskId !== null && s.tasks[0].status === 'running' && s.tasks[0].text.indexOf('[用户确认]') < 0, 'task text stays original (confirmation NOT mixed into it)')
+  ok(Array.isArray(s.tasks[0].trace) && s.tasks[0].trace.length === 2 && s.tasks[0].trace[0].role === 'assistant' && s.tasks[0].trace[0].text.indexOf('dsh-todo:start') >= 0 && s.tasks[0].trace[1].role === 'user' && s.tasks[0].trace[1].text === '我选方案A', 'Q&A round recorded in the execution trace (agent question + user answer)')
   ok(h.agent.inbox.items.some(x => x.id === 'm2'), 'the confirmation message stays in the inbox (visible in chat)')
   // the agent answers the confirmation directly; the turn completes the task
   h.claim(m2, 94)

@@ -149,10 +149,11 @@ function createHostCore(ctx, io, opts) {
             createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
             status: t.status === 'failed' ? 'failed' : (t.status === 'interrupted' ? 'interrupted' : (t.status === 'confirming' ? 'confirming' : 'pending')),
             error: typeof t.error === 'string' ? t.error : null,
+            trace: Array.isArray(t.trace) ? t.trace.filter(x => x && (x.role === 'user' || x.role === 'assistant') && typeof x.text === 'string').map(x => ({ role: x.role, text: x.text })) : [],
           }))
         : []
       b.state = {
-        enabled: data.enabled === true,
+        enabled: false,
         xMinutes: numClamp(data.xMinutes, 30, 0, 1440),
         peakWindows: normWindows(data.peakWindows, data) || defaults().peakWindows,
         peakDays: data.peakDays === 'daily' ? 'daily' : 'weekdays',
@@ -202,7 +203,7 @@ function createHostCore(ctx, io, opts) {
       notifyBrowser: st.notifyBrowser,
       paused: st.paused,
       pausedReason: st.pausedReason,
-      tasks: st.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null })),
+      tasks: st.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null, trace: Array.isArray(t.trace) ? t.trace.map(x => ({ role: x.role, text: x.text })) : [] })),
       inflightTaskId: st.inflightTaskId || null,
     }
   }
@@ -274,7 +275,7 @@ function createHostCore(ctx, io, opts) {
   function addTask(b, text) {
     const t = String(text || '').trim()
     if (!t) return null
-    const task = { id: nextTaskId(), text: t, createdAt: Date.now(), status: 'pending', error: null }
+    const task = { id: nextTaskId(), text: t, createdAt: Date.now(), status: 'pending', error: null, trace: [] }
     b.state.tasks.push(task)
     scheduleSave(b)
     return task
@@ -355,6 +356,7 @@ function createHostCore(ctx, io, opts) {
       errorSeen: false,
       sawReply: false,
       sawTodo: false,
+      todoText: null,
       markerOk: !b.state.strictMode,
       markerNeedMore: false,
       task,
@@ -503,6 +505,8 @@ function createHostCore(ctx, io, opts) {
       current.task.status = 'confirming'
       current.task.error = '等待用户确认（决策清单）'
       reinsertTask(b, current.task, current.index)
+      if (!Array.isArray(current.task.trace)) current.task.trace = []
+      if (current.todoText) current.task.trace.push({ role: 'assistant', text: current.todoText })
       setPaused(b, 'task-confirming')
       console.log('[pvq] settle ' + current.task.id + ' HOLD (confirming)')
       return
@@ -546,7 +550,10 @@ function createHostCore(ctx, io, opts) {
     const m = payload.message
     if (m && m.role === 'assistant' && b.inflight) {
       b.inflight.sawReply = true
-      if (hasTodoMarker(extractText(m))) b.inflight.sawTodo = true
+      if (hasTodoMarker(extractText(m))) {
+        b.inflight.sawTodo = true
+        b.inflight.todoText = extractText(m)
+      }
       return
     }
     if (!b.state.enabled) return
@@ -566,7 +573,8 @@ function createHostCore(ctx, io, opts) {
     }
     const confirmTask = b.state.tasks.find(t => t.status === 'confirming')
     if (confirmTask && b.state.paused && b.state.pausedReason === 'task-confirming') {
-      confirmTask.text = confirmTask.text + '\n\n[用户确认] ' + extractText(m)
+      if (!Array.isArray(confirmTask.trace)) confirmTask.trace = []
+      confirmTask.trace.push({ role: 'user', text: extractText(m) })
       confirmTask.status = 'running'
       confirmTask.error = null
       b.state.paused = false
@@ -657,7 +665,10 @@ function createHostCore(ctx, io, opts) {
       b.diag.assistantEvents++
       if (b.inflight.turn === null && typeof event.data.turn === 'number') b.inflight.turn = event.data.turn
       b.inflight.sawReply = true
-      if (hasTodoMarker(extractText(event.data.message))) b.inflight.sawTodo = true
+      if (hasTodoMarker(extractText(event.data.message))) {
+        b.inflight.sawTodo = true
+        b.inflight.todoText = extractText(event.data.message)
+      }
       if (b.state.strictMode) {
         const text = extractText(event.data.message)
         if (text.indexOf('__TASK_DONE__') >= 0) b.inflight.markerOk = true
@@ -732,7 +743,7 @@ function createHostCore(ctx, io, opts) {
       agentStatus: agent ? agent.status : null,
       diag: { statusEvents: b.diag.statusEvents, turnEndEvents: b.diag.turnEndEvents, turnStopping: b.diag.turnStopping, watchdogTicks: b.diag.watchdogTicks, assistantEvents: b.diag.assistantEvents },
       lastFail: b.lastFail,
-      tasks: b.state.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null })),
+      tasks: b.state.tasks.map(t => ({ id: t.id, text: t.text, createdAt: t.createdAt, status: t.status, error: t.error || null, trace: Array.isArray(t.trace) ? t.trace.map(x => ({ role: x.role, text: x.text })) : [] })),
       period: {
         inValley: info.inValley,
         inPeak: info.inPeak,
