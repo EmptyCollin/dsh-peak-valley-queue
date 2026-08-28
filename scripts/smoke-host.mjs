@@ -900,6 +900,33 @@ console.log('== smoke-host: restart replay — stale pvq- message re-inserted wh
   ok(s.tasks.length === 0, 'replayed stale pvq- message NOT queued')
 }
 
+console.log('== smoke-host: replay with NORMALIZED source (rpcId stripped) is still swept by message-id prefix ==')
+{
+  const h = makeHarness()
+  // The loop can normalize source.rpcId away when it replays a stale dispatch;
+  // the "pvq-" message-id prefix must still identify it as ours (NOT a new
+  // user input) so it is removed instead of re-queued/re-run.
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  h.insert({
+    id: 'pvq-tdeadbeef000003', role: 'user',
+    content: [{ type: 'text', text: '老版本重复派发的任务' }],
+    source: { kind: 'user' }, // rpcId stripped by the loop
+  })
+  ok(!h.agent.inbox.items.some(x => x && x.id === 'pvq-tdeadbeef000003'), 'normalized-source pvq- replay removed from inbox (id prefix match)')
+  let s = await h.getState()
+  ok(s.tasks.length === 0, 'normalized-source pvq- replay NOT re-queued')
+  // same via the sweep path (pending list, no inserted event)
+  h.agent.inbox.nextTurn.push({
+    id: 'pvq-tdeadbeef000004', role: 'user',
+    content: [{ type: 'text', text: '重水合遗留' }],
+    source: { kind: 'user' },
+  })
+  h.intervals[0]()
+  ok(!h.agent.inbox.nextTurn.some(x => x && x.id === 'pvq-tdeadbeef000004'), 'sweep removes normalized-source pvq- pending message')
+  s = await h.getState()
+  ok(s.tasks.length === 0, 'swept message not queued')
+}
+
 console.log('== smoke-host: scheduler sweep keeps the CURRENT inflight dispatch ==')
 {
   const h = makeHarness()

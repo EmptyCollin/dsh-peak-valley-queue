@@ -142,8 +142,15 @@ function createHostCore(ctx, io, opts) {
         if (info) data = JSON.parse(await fs().readText(target))
       }
       if (!data || typeof data !== 'object') return
+      const seenTaskIds = new Set()
       const tasks = Array.isArray(data.tasks)
-        ? data.tasks.filter(t => t && typeof t.id === 'string' && typeof t.text === 'string').map(t => {
+        ? data.tasks.filter(t => {
+            if (t && typeof t.id === 'string') {
+              if (seenTaskIds.has(t.id)) return false
+              seenTaskIds.add(t.id)
+            }
+            return t && typeof t.id === 'string' && typeof t.text === 'string'
+          }).map(t => {
             const raw = t.status
             const wasMidFlight = raw === 'running' || raw === 'confirming'
             return {
@@ -293,7 +300,8 @@ function createHostCore(ctx, io, opts) {
     }
   }
   function reinsertTask(b, task, index) {
-    if (b.state.tasks.indexOf(task) < 0) {
+    const exists = b.state.tasks.some(t => t === task || t.id === task.id)
+    if (!exists) {
       const at = typeof index === 'number' ? Math.max(0, Math.min(index, b.state.tasks.length)) : b.state.tasks.length
       b.state.tasks.splice(at, 0, task)
     }
@@ -449,15 +457,20 @@ function createHostCore(ctx, io, opts) {
   function isSeen(b, id) {
     return b.seenMessageIds.has(id)
   }
+  function isPvqDispatched(m) {
+    if (!m) return false
+    const rpc = m.source && m.source.rpcId
+    return (typeof rpc === 'string' && rpc.indexOf('pvq') === 0) ||
+      (typeof m.id === 'string' && m.id.indexOf('pvq-') === 0)
+  }
   function sweepAgentInbox(agent, keepId) {
     if (!agent || !agent.inbox) return
     const lists = [agent.inbox.nextTurn, agent.inbox.nextStep].filter(l => Array.isArray(l))
     if (lists.length === 0) return
     for (const list of lists) {
       for (const m of list) {
-        if (!m || m.role !== 'user' || !m.source) continue
-        const rpc = m.source.rpcId
-        if (typeof rpc !== 'string' || rpc.indexOf('pvq') !== 0) continue
+        if (!m || m.role !== 'user') continue
+        if (!isPvqDispatched(m)) continue
         if (keepId && m.id === keepId) continue
         try {
           if (typeof agent.inbox.remove === 'function') agent.inbox.remove(m.id)
@@ -596,7 +609,7 @@ function createHostCore(ctx, io, opts) {
     const src = m && m.source
     const isUser = m.role === 'user' && src && src.kind === 'user'
     const oursInflight = isUser && !!b.inflight && m.id === b.inflight.messageId
-    const oursStale = isUser && !oursInflight && typeof src.rpcId === 'string' && src.rpcId.indexOf('pvq') === 0
+    const oursStale = isUser && !oursInflight && isPvqDispatched(m)
     if (oursInflight) return
     if (oursStale) {
       try {
