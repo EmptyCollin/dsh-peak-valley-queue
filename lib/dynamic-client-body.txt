@@ -120,7 +120,9 @@ function createClientCore(ctx, hostCall) {
 .pvq-trace-role{flex:none;font-weight:700;color:var(--dsw-alias-label-secondary,#888)}
 .pvq-trace-item.a .pvq-trace-role{color:var(--dsw-alias-state-success-primary,#2ecc71)}
 .pvq-trace-item.q .pvq-trace-role{color:var(--dsw-alias-brand-primary,#5b8cff)}
-.pvq-trace-text{flex:1;min-width:0;word-break:break-word;white-space:pre-wrap}`
+.pvq-trace-text{flex:1;min-width:0;word-break:break-word;white-space:pre-wrap;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}
+.pvq-trace-text.long{cursor:pointer}
+.pvq-trace-text.expanded{display:block;-webkit-line-clamp:unset;overflow:visible}`
   function ensureCss() {
     if (typeof document === 'undefined') return
     const selector = 'style[data-plugin-css="dsh-peak-valley-queue"]'
@@ -401,13 +403,16 @@ function createClientCore(ctx, hostCall) {
     const { task, index, lastIndex, canAuto, inflight, dragging, onGripDown, onSend, onDelete, onEdit, onMerge, onForce } = props
     const [editing, setEditing] = React.useState(false)
     const [expanded, setExpanded] = React.useState(false)
-    const [showTrace, setShowTrace] = React.useState(false)
+    // 决策轨迹默认展开（完整问答对可见）；单条问/答三行截断、可单独展开收起
+    const [showTrace, setShowTrace] = React.useState(true)
+    const [expandedTrace, setExpandedTrace] = React.useState({})
     const [draft, setDraft] = React.useState(task.text)
     const failed = task.status === 'failed'
     const interrupted = task.status === 'interrupted'
     const confirming = task.status === 'confirming'
     const running = task.status === 'running' || inflight
     const longText = !editing && task.text.length > TEXT_CLAMP
+    const toggleTraceItem = (i) => setExpandedTrace((prev) => ({ ...prev, [i]: !prev[i] }))
     const save = () => {
       const t = draft.trim()
       if (t && t !== task.text) onEdit(task.id, t)
@@ -462,12 +467,21 @@ function createClientCore(ctx, hostCall) {
       }, expanded ? '收拢 ▴' : '展开 ▾') : null,
       Array.isArray(task.trace) && task.trace.length > 0 ? React.createElement('div', { className: 'pvq-trace' },
         React.createElement('button', { className: 'pvq-expand', onClick: () => setShowTrace(!showTrace) },
-          '执行痕迹（' + task.trace.length + ' 轮问答）' + (showTrace ? ' ▴' : ' ▾')),
+          '决策轨迹（' + task.trace.length + ' 轮问答）' + (showTrace ? ' ▴' : ' ▾')),
         showTrace ? React.createElement('div', { className: 'pvq-trace-list' },
-          task.trace.map((x, i) => React.createElement('div', { className: 'pvq-trace-item ' + (x.role === 'assistant' ? 'q' : 'a'), key: i },
-            React.createElement('span', { className: 'pvq-trace-role' }, x.role === 'assistant' ? '问' : '答'),
-            React.createElement('span', { className: 'pvq-trace-text' }, x.text),
-          )),
+          task.trace.map((x, i) => {
+            const traceLong = typeof x.text === 'string' && x.text.length > TEXT_CLAMP
+            const traceExp = !!expandedTrace[i]
+            return React.createElement('div', { className: 'pvq-trace-item ' + (x.role === 'assistant' ? 'q' : 'a'), key: i },
+              React.createElement('span', { className: 'pvq-trace-role' }, x.role === 'assistant' ? '问' : '答'),
+              React.createElement('span', {
+                className: 'pvq-trace-text' + (traceExp ? ' expanded' : '') + (traceLong ? ' long' : ''),
+                title: traceLong && !traceExp ? '点击展开' : undefined,
+                onClick: () => { if (traceLong) toggleTraceItem(i) },
+              }, x.text),
+              traceLong ? React.createElement('button', { className: 'pvq-expand', onClick: () => toggleTraceItem(i) }, traceExp ? '收拢 ▴' : '展开 ▾') : null,
+            )
+          }),
         ) : null,
       ) : null,
       React.createElement('div', { className: 'pvq-actions' },
