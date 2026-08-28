@@ -712,7 +712,7 @@ function createClientCore(ctx, hostCall) {
       React.createElement('span', { className: 'pvq-tag ' + periodCls }, periodTag),
       autoLabel ? React.createElement('span', { className: 'pvq-tag' }, autoLabel) : null,
       React.createElement('span', { className: 'pvq-meta' },
-        (inValley ? '距下一峰段 ' : '距下一谷段 ') + fmtDur(nextSecs) + '｜队列 ' + tasks.length + ' 项' + (paused ? '｜暂停中，新输入排队等待' : '') + (!st.agentFound ? '｜代理不可用' : '')),
+        (inValley ? '距下一峰段 ' : '距下一谷段 ') + fmtDur(nextSecs) + '｜队列 ' + tasks.length + ' 项' + (paused ? (st.pausedReason === 'task-confirming' ? '｜等待你的确认：发送消息即继续本任务' : '｜暂停中，新输入排队等待') : '') + (!st.agentFound ? '｜代理不可用' : '')),
     )
     const configHeader = React.createElement('div', { className: 'pvq-section-title', onClick: () => setShowConfig(!showConfig) },
       React.createElement('span', null, '时段与配置'),

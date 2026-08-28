@@ -40,6 +40,9 @@
       ]
     }
   },
+  "dependencies": {
+    "dsh-todo-enhancer": "github:EmptyCollin/dsh-todo-enhancer"
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
     "react": "^18.2.0"

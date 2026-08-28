@@ -338,7 +338,10 @@ console.log('== smoke-host: merge-task + reorder-tasks ==')
   const h = makeHarness()
   await h.rpc('set-session', { sessionId: 'sid-1' })
   await h.rpc('set-enabled', { enabled: true })
-  await h.rpc('set-x', { xMinutes: 1440 }) // canAuto false -> added tasks stay pending
+  // all-day peak -> canAuto false deterministically, regardless of clock/day
+  await h.rpc('set-peak-days', { daily: true })
+  await h.rpc('set-peak-windows', { windows: [{ start: '00:00', end: '23:59' }] })
+  await h.rpc('set-x', { xMinutes: 30 })
   await h.rpc('add-task', { text: '任务A' })
   await h.rpc('add-task', { text: '任务B' })
   await h.rpc('add-task', { text: '任务C' })
@@ -737,6 +740,27 @@ console.log('== smoke-host: confirming task is NOT auto-run by continue; a pendi
   await h.rpc('continue-queue', {})
   s = await h.getState()
   ok(s.paused === false && s.tasks.length === 2 && s.tasks[0].status === 'confirming' && s.tasks[1].status === 'running', 'continue clears pause; confirming task NOT re-dispatched; pending follow-up dispatched instead')
+}
+
+console.log('== smoke-host: confirmation input merges into the held confirming task (NOT a new task) ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1)
+  h.claim(h.agent.inbox.items[0], 93)
+  h.fire('session/event', 'dsh', { id: 'sid-1' }, { type: 'assistant/message', data: { turn: 93, message: { content: [{ type: 'text', text: '请选择：\n<!-- dsh-todo:start -->\n- [ ] 方案A\n- [ ] 方案B\n<!-- dsh-todo:end -->' }] } } })
+  h.endTurn(93, 'completed', {})
+  let s = await h.getState()
+  ok(s.tasks.length === 1 && s.tasks[0].status === 'confirming' && s.paused && s.pausedReason === 'task-confirming', 'held as confirming + paused')
+  // the user confirms through the dsh-todo panel: a new chat message arrives
+  const m2 = h.userMessage('m2', '我选方案A')
+  h.insert(m2)
+  s = await h.getState()
+  ok(s.tasks.length === 1 && s.paused === false, 'confirmation did NOT create a new task; pause cleared')
+  ok(s.tasks[0].status === 'running' && s.tasks[0].text.indexOf('[用户确认] 我选方案A') >= 0, 'confirmation merged into the same task and it dispatched')
 }
 
 console.log('== smoke-host: reload-state re-reads the session file (no crash, bucket kept) ==')

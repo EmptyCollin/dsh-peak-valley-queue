@@ -570,6 +570,18 @@ function createHostCore(ctx, io, opts) {
       return
     }
     markSeen(b, m.id)
+    const confirmTask = b.state.tasks.find(t => t.status === 'confirming')
+    if (confirmTask && b.state.paused && b.state.pausedReason === 'task-confirming') {
+      confirmTask.text = confirmTask.text + '\n\n[用户确认] ' + extractText(m)
+      confirmTask.status = 'pending'
+      confirmTask.error = null
+      b.state.paused = false
+      b.state.pausedReason = null
+      scheduleSave(b)
+      console.log('[pvq] confirmation merged into ' + confirmTask.id + ' (not a new task)')
+      maybeDispatch(b)
+      return
+    }
     addTask(b, extractText(m))
     console.log('[pvq] intercepted input -> queue (' + m.id + ')' + (b.state.paused ? ' (paused: waiting)' : ''))
     maybeDispatch(b)
