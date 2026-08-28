@@ -25,6 +25,7 @@
     "build:client": "node scripts/build-bundle.mjs",
     "smoke": "node scripts/smoke-bundle.mjs && node scripts/smoke-host.mjs",
     "smoke:host": "node scripts/smoke-host.mjs",
+    "inject": "node scripts/inject-state.mjs",
     "test": "node scripts/build-bundle.mjs && node scripts/smoke-bundle.mjs && node scripts/smoke-host.mjs"
   },
   "dsh": {

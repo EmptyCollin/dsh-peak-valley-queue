@@ -808,6 +808,20 @@ function createHostCore(ctx, io, opts) {
     await loadState(id)
     return { ok: true, adopted: b ? b.sid : id }
   })
+  // Test/dev helper: re-read the session's state file into the live bucket so
+  // tasks injected into the persistence file (scripts/inject-state.mjs) take
+  // effect immediately — no restart, no page reload.
+  io.handle('reload-state', async (args) => {
+    const sid = sidOf(args)
+    if (!sid) return { ok: false, reason: 'no-session' }
+    const b = bucketFor(sid)
+    cancelSettleTimer(b)
+    b.inflight = null
+    b.state.inflightTaskId = null
+    await loadState(sid)
+    maybeDispatch(b)
+    return { ok: true, adopted: sid }
+  })
   io.handle('get-state', (args) => {
     const b = bucketOf(args)
     if (!b) return null

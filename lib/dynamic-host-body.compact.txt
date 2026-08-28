@@ -663,6 +663,17 @@ function createHostCore(ctx, io, opts) {
     await loadState(id)
     return { ok: true, adopted: b ? b.sid : id }
   })
+  io.handle('reload-state', async (args) => {
+    const sid = sidOf(args)
+    if (!sid) return { ok: false, reason: 'no-session' }
+    const b = bucketFor(sid)
+    cancelSettleTimer(b)
+    b.inflight = null
+    b.state.inflightTaskId = null
+    await loadState(sid)
+    maybeDispatch(b)
+    return { ok: true, adopted: sid }
+  })
   io.handle('get-state', (args) => {
     const b = bucketOf(args)
     if (!b) return null

@@ -739,6 +739,18 @@ console.log('== smoke-host: confirming task is NOT auto-run by continue; a pendi
   ok(s.paused === false && s.tasks.length === 2 && s.tasks[0].status === 'confirming' && s.tasks[1].status === 'running', 'continue clears pause; confirming task NOT re-dispatched; pending follow-up dispatched instead')
 }
 
+console.log('== smoke-host: reload-state re-reads the session file (no crash, bucket kept) ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.rpc('set-x', { xMinutes: 5 })
+  const r = await h.rpc('reload-state', { sessionId: 'sid-1' })
+  const s = await h.rpc('get-state', { sessionId: 'sid-1' })
+  ok(r && r.ok === true && r.adopted === 'sid-1', 'reload-state returns ok for a known session')
+  ok(s && s.enabled === true && s.xMinutes === 5, 'bucket state survives reload (mock has no fs -> file read is a no-op, in-memory state kept)')
+}
+
 console.log('== smoke-host: force-settle last-resort cleanup ==')
 {
   const h = makeHarness()
