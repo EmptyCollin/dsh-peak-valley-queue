@@ -1,6 +1,6 @@
 {
   "name": "dsh-peak-valley-queue",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DeepSeek Harness 峰谷任务排队插件：开关拦截输入入队，DeepSeek API 谷段（工作日 09:00-12:00 / 14:00-18:00 之外）自动按序执行，支持编辑/删除/拖拽排序/手动送出/失败暂停恢复/严格完成标志校验，队列与配置本地持久化，UI 为 better-sidebar 页签。Peak/valley-pricing task queue with switch, valley-window auto execution, edit/delete/drag/send/pause-resume, strict completion markers, local persistence and a better-sidebar tab.",
   "type": "module",
   "main": "lib/index.js",

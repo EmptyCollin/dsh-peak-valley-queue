@@ -38,9 +38,16 @@ function makeHarness() {
 
   const inbox = {
     items: [],
+    nextTurn: [], // mirrors the real Inbox's pending lists (rehydrated after restart)
+    nextStep: [],
     remove(id) {
       const i = this.items.findIndex((x) => x && x.id === id)
       if (i >= 0) this.items.splice(i, 1)
+      for (const list of [this.nextTurn, this.nextStep]) {
+        const j = list.findIndex((x) => x && x.id === id)
+        if (j >= 0) list.splice(j, 1)
+      }
+      return i >= 0
     },
   }
 
@@ -63,6 +70,7 @@ function makeHarness() {
       this.status = 'running'
       fire('agent/status', { agent: this, status: 'running' })
       inbox.items.push(msg)
+      inbox.nextTurn.push(msg)
       fire('agent/inbox/inserted', { agent: this, message: msg })
     },
     inject() { this.injectCalls++ },
@@ -72,9 +80,16 @@ function makeHarness() {
   // Second mock agent (sid-2) for per-session independence tests.
   const inbox2 = {
     items: [],
+    nextTurn: [],
+    nextStep: [],
     remove(id) {
       const i = this.items.findIndex((x) => x && x.id === id)
       if (i >= 0) this.items.splice(i, 1)
+      for (const list of [this.nextTurn, this.nextStep]) {
+        const j = list.findIndex((x) => x && x.id === id)
+        if (j >= 0) list.splice(j, 1)
+      }
+      return i >= 0
     },
   }
   const agent2 = {
@@ -93,6 +108,7 @@ function makeHarness() {
       this.status = 'running'
       fire('agent/status', { agent: this, status: 'running' })
       inbox2.items.push(msg)
+      inbox2.nextTurn.push(msg)
       fire('agent/inbox/inserted', { agent: this, message: msg })
     },
     inject() { this.injectCalls++ },
@@ -102,10 +118,12 @@ function makeHarness() {
   // inbox, THEN fires agent/inbox/inserted.
   const insert = (msg) => {
     inbox.items.push(msg)
+    inbox.nextTurn.push(msg)
     fire('agent/inbox/inserted', { agent, message: msg })
   }
   const insertFor = (ag, msg) => {
     ag.inbox.items.push(msg)
+    ag.inbox.nextTurn.push(msg)
     fire('agent/inbox/inserted', { agent: ag, message: msg })
   }
 
@@ -114,6 +132,9 @@ function makeHarness() {
       if (id === sessionAgent.id) return sessionAgent
       if (id === agent2.id) return agent2
       return undefined
+    },
+    list() {
+      return [sessionAgent, agent2]
     },
   }
 
@@ -125,13 +146,24 @@ function makeHarness() {
     },
   }
 
+  // Minimal fs mock so restart/loadState regression tests can seed a state
+  // file; an empty map keeps every pre-existing test's persistence a no-op.
+  const fsMock = {
+    stateFiles: {},
+    async resolve(rel) { return rel },
+    async stat(target) { return Object.prototype.hasOwnProperty.call(this.stateFiles, target) ? {} : null },
+    async readText(target) { return this.stateFiles[target] },
+    async writeText(target, text) { this.stateFiles[target] = text },
+  }
+
   const ctx = {
     on(event, fn) { (listeners[event] = listeners[event] || []).push(fn) },
     interval(fn) { intervals.push(fn) },
     get(name) {
       if (name === 'agents') return agents
       if (name === 'shell') return shell
-      return undefined // no fs / sandboxPolicy -> persistence is a no-op
+      if (name === 'fs') return fsMock
+      return undefined // no sandboxPolicy -> persistence targets the mock map
     },
   }
 
@@ -149,7 +181,7 @@ function makeHarness() {
   }
 
   return {
-    fire, insert, insertFor, intervals, agent, agent2, agents, shell, notifyRuns,
+    fire, insert, insertFor, intervals, agent, agent2, agents, shell, notifyRuns, fs: fsMock,
     rpc,
     getState: () => rpc('get-state', {}),
     // Force a deterministic valley: empty peak windows (23:59->23:59) are
@@ -684,6 +716,24 @@ console.log('== smoke-host: re-inserted dispatched copy (source normalized) afte
   ok(s.tasks.length === 0, 're-inserted dispatched copy (normalized source) is NOT re-queued')
 }
 
+console.log('== smoke-host: double-mount — message already consumed by another host is NOT re-queued ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  // A second host instance already took this message out of the inbox: the
+  // real Inbox.remove returns FALSE (no throw) in that case, and this host
+  // must skip enqueueing instead of adding a duplicate.
+  h.insert(m1)
+  const s = await h.getState()
+  ok(s.tasks.length === 1, 'single-host flow queues exactly once (sanity)')
+  h.fire('agent/inbox/inserted', { agent: h.agent, message: m1 }) // re-fired, already consumed
+  const s2 = await h.getState()
+  ok(s2.tasks.length === 1, 're-fired already-consumed message is NOT queued a second time (double-mount safe)')
+}
+
 console.log('== smoke-host: per-session queues are independent (multi-workspace) ==')
 {
   const h = makeHarness()
@@ -809,6 +859,134 @@ console.log('== smoke-host: switch off -> input passes through ==')
   ok(h.agent.inbox.items.length === 1, 'switch off -> user input untouched (stays in inbox)')
   const s = await h.getState()
   ok(s.tasks.length === 0, 'switch off -> nothing queued')
+}
+
+console.log('== smoke-host: restart replay — stale pvq- inbox message is swept at set-session ==')
+{
+  const h = makeHarness()
+  // Simulate a session resumed after restart: the agent inbox was rehydrated
+  // with a dispatched-task message left pending at shutdown (rpcId "pvq:...").
+  // pvq must remove it so the agent loop never processes it (the auto-send the
+  // user reported) while the queue switch is OFF.
+  h.agent.inbox.nextTurn.push({
+    id: 'pvq-tdeadbeef000001', role: 'user',
+    content: [{ type: 'text', text: '重启前遗留的任务' }],
+    source: { kind: 'user', rpcId: 'pvq:tdeadbeef000001' },
+  })
+  h.agent.inbox.nextTurn.push({
+    id: 'real-user-msg', role: 'user',
+    content: [{ type: 'text', text: '普通消息' }],
+    source: { kind: 'user', rpcId: undefined },
+  })
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  ok(!h.agent.inbox.nextTurn.some(x => x && x.id === 'pvq-tdeadbeef000001'), 'stale pvq- message removed from inbox at set-session (no auto-send)')
+  ok(h.agent.inbox.nextTurn.some(x => x && x.id === 'real-user-msg'), 'unrelated pending user message untouched by the sweep')
+  const s = await h.getState()
+  ok(s.tasks.length === 0 && s.enabled === false, 'switch stays OFF after restart; nothing queued/dispatched')
+}
+
+console.log('== smoke-host: restart replay — stale pvq- message re-inserted while switch OFF is removed, not auto-sent ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' }) // switch off, empty queue
+  // the harness re-publishes the leftover dispatched message after restart
+  h.insert({
+    id: 'pvq-tdeadbeef000002', role: 'user',
+    content: [{ type: 'text', text: '重启前遗留的任务' }],
+    source: { kind: 'user', rpcId: 'pvq:tdeadbeef000002' },
+  })
+  ok(!h.agent.inbox.items.some(x => x && x.id === 'pvq-tdeadbeef000002'), 'replayed stale pvq- message removed from inbox while switch OFF')
+  const s = await h.getState()
+  ok(s.tasks.length === 0, 'replayed stale pvq- message NOT queued')
+}
+
+console.log('== smoke-host: scheduler sweep keeps the CURRENT inflight dispatch ==')
+{
+  const h = makeHarness()
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  await h.rpc('set-enabled', { enabled: true })
+  await h.setupValley()
+  const m1 = h.userMessage('m1', '任务一')
+  h.insert(m1) // immediate dispatch; the pvq- message is now pending in the inbox
+  const dispatched = h.agent.inbox.items[0]
+  ok(!!dispatched && dispatched.source.rpcId.indexOf('pvq') === 0, 'dispatched pvq- message pending in inbox')
+  h.intervals[0]() // scheduler tick -> sweep must NOT remove the inflight dispatch
+  ok(h.agent.inbox.nextTurn.some(x => x && x.id === dispatched.id), 'scheduler sweep keeps the CURRENT inflight dispatch message')
+  ok(h.agent.followupCalls === 1 && h.agent.inbox.items.length === 1, 'still exactly one dispatch, message intact')
+}
+
+console.log('== smoke-host: restart — running/confirming tasks downgraded, stale confirming pause cleared ==')
+{
+  const h = makeHarness()
+  h.fs.stateFiles['.dsh/peak-valley-queue/sid-1.json'] = JSON.stringify({
+    version: 5, enabled: true, xMinutes: 30,
+    peakWindows: [{ start: '09:00', end: '12:00' }, { start: '14:00', end: '18:00' }],
+    peakDays: 'weekdays', useLocalTime: true, utcOffsetHours: 8,
+    strictMode: false, notifyEnabled: true, notifyCommand: '', notifyBrowser: true,
+    paused: true, pausedReason: 'task-confirming',
+    tasks: [
+      { id: 't1', text: '执行中任务', createdAt: 1, status: 'running', error: null, trace: [] },
+      { id: 't2', text: '待确认任务', createdAt: 2, status: 'confirming', error: null, trace: [] },
+      { id: 't3', text: '排队任务', createdAt: 3, status: 'pending', error: null, trace: [] },
+    ],
+    inflightTaskId: null,
+  })
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  const s = await h.getState()
+  ok(s.enabled === false, 'switch OFF after restart regardless of persisted enabled=true')
+  ok(s.paused === false && s.pausedReason === null, 'stale task-confirming pause cleared on restart (no input hijack)')
+  const byId = Object.fromEntries(s.tasks.map(t => [t.id, t]))
+  ok(byId.t1 && byId.t1.status === 'interrupted' && byId.t1.error === '服务重启，任务未完成', 'restored running task downgraded to interrupted')
+  ok(byId.t2 && byId.t2.status === 'interrupted', 'restored confirming task downgraded to interrupted')
+  ok(byId.t3 && byId.t3.status === 'pending', 'restored pending task stays queued')
+  // the downgraded tasks must NEVER auto-dispatch — only 'pending' tasks run
+  await h.rpc('set-peak-windows', { windows: [] }) // always valley
+  await h.rpc('set-enabled', { enabled: true })
+  let s2 = await h.getState()
+  ok(h.agent.followupCalls === 1 && s2.inflightTaskId === byId.t3.id, 're-enable dispatches ONLY the pending task, never the downgraded mid-flight ones')
+  // scheduleSave runs on an async chain — give it a tick before reading back
+  await new Promise((r) => setTimeout(r, 30))
+  const persisted = JSON.parse(h.fs.stateFiles['.dsh/peak-valley-queue/sid-1.json'])
+  const p1 = persisted.tasks.find(t => t.id === 't1')
+  const p2 = persisted.tasks.find(t => t.id === 't2')
+  ok(p1 && p1.status === 'interrupted' && p2 && p2.status === 'interrupted', 'downgrade persisted to the state file (no stale hijack on the next restart either)')
+}
+
+console.log('== smoke-host: restart — a pending task auto-dispatches ONLY after the user enables the queue ==')
+{
+  const h = makeHarness()
+  h.fs.stateFiles['.dsh/peak-valley-queue/sid-1.json'] = JSON.stringify({
+    version: 5, enabled: true, xMinutes: 0,
+    peakWindows: [], peakDays: 'weekdays', useLocalTime: true, utcOffsetHours: 8,
+    strictMode: false, notifyEnabled: true, notifyCommand: '', notifyBrowser: true,
+    paused: false, pausedReason: null,
+    tasks: [{ id: 'tp1', text: '重启前排队任务', createdAt: 1, status: 'pending', error: null, trace: [] }],
+    inflightTaskId: null,
+  })
+  await h.rpc('set-session', { sessionId: 'sid-1' })
+  let s = await h.getState()
+  ok(s.enabled === false && h.agent.followupCalls === 0, 'restart with queue OFF -> restored pending task does NOT dispatch')
+  h.intervals[0]() // scheduler ticks do not dispatch while OFF
+  ok(h.agent.followupCalls === 0, 'scheduler does not dispatch while switch OFF')
+  await h.rpc('set-enabled', { enabled: true }) // user deliberately enables
+  s = await h.getState()
+  ok(h.agent.followupCalls === 1 && s.tasks.length === 1 && s.tasks[0].status === 'running', 'user enabling the queue dispatches the restored pending task (expected)')
+}
+
+console.log('== smoke-host: global sweep covers agents without a bucket (boot backstop) ==')
+{
+  const h = makeHarness()
+  // A session resumed at boot whose client has NOT registered yet (no bucket):
+  // its rehydrated stale pvq- message must be removed by the global sweep.
+  h.agent.inbox.nextTurn.push({
+    id: 'pvq-tboot00000001', role: 'user',
+    content: [{ type: 'text', text: '重启遗留' }],
+    source: { kind: 'user', rpcId: 'pvq:tboot00000001' },
+  })
+  h.intervals[0]() // global sweep runs on the scheduler tick without any set-session
+  ok(!h.agent.inbox.nextTurn.some(x => x && x.id === 'pvq-tboot00000001'), 'global sweep removes stale pvq- message from an unregistered agent inbox')
+  const s = await h.getState()
+  ok(s === null || s.tasks.length === 0, 'nothing queued for an unregistered session')
 }
 
 console.log('')

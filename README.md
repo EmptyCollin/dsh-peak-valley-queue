@@ -107,7 +107,7 @@ scripts/
   build-dynamic.mjs   # 由 host-core/client-core 重新生成动态体
   build-bundle.mjs    # 由 client-core 生成 lib/client.bundle.js
   compact-dynamic.mjs # 生成去注释 compact 体（cordis_define 传输用）
-  smoke-host.mjs      # Host 核心回归（mock ctx/agents，78 项）
+  smoke-host.mjs      # Host 核心回归（mock ctx/agents，112 项）
   smoke-bundle.mjs    # Client bundle 冒烟（槽位注册 / 侧边板迁移）
 ```
 
@@ -118,6 +118,13 @@ npm run check    # 语法检查（全部入口 node --check）
 npm run build    # 重新生成动态体 + client bundle + 冒烟
 npm run smoke    # 仅跑冒烟（smoke-bundle + smoke-host）
 ```
+
+## 变更记录 / Changelog
+
+- **重启重放防护（v0.1.1）**：修复「重启服务后旧任务被自动发出」与「输入被静默吞掉 / 被当作过期的待确认回答」两类严重问题。
+  - 根因一：DSH 的 agent Inbox 会在会话恢复时从持久化的 `agent/inbox/spliced` 事件**重水合遗留的待处理消息**——重启前仍在 inbox 里的派发消息（`rpcId: pvq:...`）会在重启后被 agent 循环当作新输入处理，即使开关是关闭的也会自动发出。现在 `set-session` / `reload-state` / 10s 调度器都会清扫这类**过期的 pvq- 消息**（保留当前执行中任务的那一条）；`agent/inbox/inserted` 拦截也改为：当前执行中消息放行、过期 pvq- 消息**移除**（开关关闭时同样生效）。
+  - 根因二：重启后 `loadState` 会把「执行中 / 待确认」任务原样恢复，导致旧的待确认任务劫持重启后的第一条输入（当成回答），或旧任务被悄悄重跑。现在重启时**执行中 / 待确认 → 打断（「服务重启，任务未完成」）**并清除过期的 `task-confirming` 暂停，只有用户显式「继续任务 / 编辑 / 送出」才会重跑；排队中的 pending 任务保留，但只在用户重新开启开关（且处于谷段）时才派发。
+  - 顺带修复：开关点击偶尔需要两次才生效（会话注册与切换 RPC 的竞态）——现在一次点击必生效且面板立即打开；`reload-state` 不再把开关重置为关闭；拦截时以 `inbox.remove` 的返回值判重，即使静态/动态两种挂载方式被同时启用，每条输入也只入队一次（不再重复添加同一个任务）。
 
 ## License
 

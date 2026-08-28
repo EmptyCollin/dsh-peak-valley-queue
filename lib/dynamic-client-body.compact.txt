@@ -207,11 +207,14 @@ function createClientCore(ctx, hostCall) {
     const target = sid || registeredSession
     const run = () => call('set-enabled', { enabled, sessionId: target || undefined }).then(() => {
       refresh(target)
-      if (enabled) openPanel()
-      else closePanel()
+      if (enabled) {
+        updatePanelMode()
+        openPanel()
+      } else {
+        closePanel()
+      }
     }).catch(() => {})
-    if (target) ensureSession(target).then(run)
-    else run()
+    Promise.resolve(target ? ensureSession(target) : undefined).then(run)
   }
   function safeSlot(name, opts, render) {
     if (!slots) return null

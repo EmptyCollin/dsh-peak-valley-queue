@@ -143,15 +143,20 @@ function createHostCore(ctx, io, opts) {
       }
       if (!data || typeof data !== 'object') return
       const tasks = Array.isArray(data.tasks)
-        ? data.tasks.filter(t => t && typeof t.id === 'string' && typeof t.text === 'string').map(t => ({
-            id: t.id,
-            text: t.text,
-            createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
-            status: t.status === 'failed' ? 'failed' : (t.status === 'interrupted' ? 'interrupted' : (t.status === 'confirming' ? 'confirming' : 'pending')),
-            error: typeof t.error === 'string' ? t.error : null,
-            trace: Array.isArray(t.trace) ? t.trace.filter(x => x && (x.role === 'user' || x.role === 'assistant') && typeof x.text === 'string').map(x => ({ role: x.role, text: x.text })) : [],
-          }))
+        ? data.tasks.filter(t => t && typeof t.id === 'string' && typeof t.text === 'string').map(t => {
+            const raw = t.status
+            const wasMidFlight = raw === 'running' || raw === 'confirming'
+            return {
+              id: t.id,
+              text: t.text,
+              createdAt: typeof t.createdAt === 'number' ? t.createdAt : Date.now(),
+              status: wasMidFlight ? 'interrupted' : (raw === 'failed' ? 'failed' : (raw === 'interrupted' ? 'interrupted' : 'pending')),
+              error: wasMidFlight ? '服务重启，任务未完成' : (typeof t.error === 'string' ? t.error : null),
+              trace: Array.isArray(t.trace) ? t.trace.filter(x => x && (x.role === 'user' || x.role === 'assistant') && typeof x.text === 'string').map(x => ({ role: x.role, text: x.text })) : [],
+            }
+          })
         : []
+      const staleConfirm = data.pausedReason === 'task-confirming'
       b.state = {
         enabled: false,
         xMinutes: numClamp(data.xMinutes, 30, 0, 1440),
@@ -163,13 +168,13 @@ function createHostCore(ctx, io, opts) {
         notifyEnabled: data.notifyEnabled === true,
         notifyCommand: typeof data.notifyCommand === 'string' ? data.notifyCommand : '',
         notifyBrowser: data.notifyBrowser !== false,
-        paused: data.paused === true,
-        pausedReason: typeof data.pausedReason === 'string' ? data.pausedReason : null,
+        paused: data.paused === true && !staleConfirm,
+        pausedReason: data.paused === true && !staleConfirm && typeof data.pausedReason === 'string' ? data.pausedReason : null,
         tasks,
         inflightTaskId: null,
       }
       b.loaded = true
-      if (data.inflightTaskId) scheduleSave(b)
+      if (data.inflightTaskId || tasks.some(t => t.status === 'interrupted' && t.error === '服务重启，任务未完成')) scheduleSave(b)
     } catch (e) {
       console.error('[pvq] load failed (' + sid + '):', e)
     }
@@ -444,6 +449,38 @@ function createHostCore(ctx, io, opts) {
   function isSeen(b, id) {
     return b.seenMessageIds.has(id)
   }
+  function sweepAgentInbox(agent, keepId) {
+    if (!agent || !agent.inbox) return
+    const lists = [agent.inbox.nextTurn, agent.inbox.nextStep].filter(l => Array.isArray(l))
+    if (lists.length === 0) return
+    for (const list of lists) {
+      for (const m of list) {
+        if (!m || m.role !== 'user' || !m.source) continue
+        const rpc = m.source.rpcId
+        if (typeof rpc !== 'string' || rpc.indexOf('pvq') !== 0) continue
+        if (keepId && m.id === keepId) continue
+        try {
+          if (typeof agent.inbox.remove === 'function') agent.inbox.remove(m.id)
+        } catch (e) {}
+      }
+    }
+  }
+  function sweepStaleInbox(b) {
+    if (!b || !b.sid) return
+    const agent = agents ? agents.get(b.sid) : undefined
+    if (!agent) return
+    sweepAgentInbox(agent, b.inflight ? b.inflight.messageId : null)
+  }
+  function sweepAllAgents() {
+    if (!agents || typeof agents.list !== 'function') return
+    try {
+      for (const agent of agents.list()) {
+        if (!agent) continue
+        const b = buckets.get(agent.id)
+        sweepAgentInbox(agent, b && b.inflight ? b.inflight.messageId : null)
+      }
+    } catch (e) {}
+  }
   const IDLE_GRACE_MS = 15000
   const IDLE_SETTLE_MS = 1200
   function cancelSettleTimer(b) {
@@ -556,15 +593,20 @@ function createHostCore(ctx, io, opts) {
       }
       return
     }
-    if (!b.state.enabled) return
     const src = m && m.source
     const isUser = m.role === 'user' && src && src.kind === 'user'
-    const isOurs = isUser && (
-      (typeof src.rpcId === 'string' && src.rpcId.indexOf('pvq') === 0) ||
-      (!!b.inflight && m.id === b.inflight.messageId)
-    )
+    const oursInflight = isUser && !!b.inflight && m.id === b.inflight.messageId
+    const oursStale = isUser && !oursInflight && typeof src.rpcId === 'string' && src.rpcId.indexOf('pvq') === 0
+    if (oursInflight) return
+    if (oursStale) {
+      try {
+        payload.agent.inbox.remove(m.id)
+      } catch (e) {}
+      return
+    }
+    if (!b.state.enabled) return
     const textOnly = Array.isArray(m.content) && m.content.length > 0 && m.content.every(x => x && x.type === 'text' && typeof x.text === 'string')
-    if (!isUser || isOurs || !textOnly) return
+    if (!isUser || !textOnly) return
     if (isSeen(b, m.id)) {
       try {
         payload.agent.inbox.remove(m.id)
@@ -600,7 +642,7 @@ function createHostCore(ctx, io, opts) {
       return
     }
     try {
-      payload.agent.inbox.remove(m.id)
+      if (payload.agent.inbox.remove(m.id) === false) return
     } catch (e) {
       return
     }
@@ -687,7 +729,9 @@ function createHostCore(ctx, io, opts) {
     console.log('[pvq] agent/error during task ' + b.inflight.taskId)
   })
   ctx.interval(() => {
+    sweepAllAgents()
     for (const b of buckets.values()) {
+      sweepStaleInbox(b)
       maybeDispatch(b)
       watchdog(b)
     }
@@ -699,16 +743,20 @@ function createHostCore(ctx, io, opts) {
     lastSid = id
     const b = bucketFor(id)
     await loadState(id)
+    sweepStaleInbox(b)
     return { ok: true, adopted: b ? b.sid : id }
   })
   io.handle('reload-state', async (args) => {
     const sid = sidOf(args)
     if (!sid) return { ok: false, reason: 'no-session' }
     const b = bucketFor(sid)
+    const wasEnabled = b.state.enabled
     cancelSettleTimer(b)
     b.inflight = null
     b.state.inflightTaskId = null
     await loadState(sid)
+    b.state.enabled = wasEnabled
+    sweepStaleInbox(b)
     maybeDispatch(b)
     return { ok: true, adopted: sid }
   })
