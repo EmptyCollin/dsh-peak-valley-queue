@@ -433,16 +433,16 @@ function createClientCore(ctx, hostCall) {
         showTrace ? React.createElement('div', { className: 'pvq-trace-list', ref: traceListRef },
           task.trace.map((x, i) => {
             const traceExp = !!expandedTrace[i]
-            const traceLong = !!traceLong[i]
+            const itemLong = !!traceLong[i]
             return React.createElement('div', { className: 'pvq-trace-item ' + (x.role === 'assistant' ? 'q' : 'a'), key: i },
               React.createElement('span', { className: 'pvq-trace-role' }, x.role === 'assistant' ? '问' : '答'),
               React.createElement('span', {
                 ref: (el) => { traceEls.current[i] = el },
-                className: 'pvq-trace-text' + (traceExp ? ' expanded' : '') + (traceLong ? ' long' : ''),
-                title: traceLong ? (traceExp ? '点击收拢' : '点击展开') : undefined,
-                onClick: () => { if (traceLong) toggleTraceItem(i) },
+                className: 'pvq-trace-text' + (traceExp ? ' expanded' : '') + (itemLong ? ' long' : ''),
+                title: itemLong ? (traceExp ? '点击收拢' : '点击展开') : undefined,
+                onClick: () => { if (itemLong) toggleTraceItem(i) },
               }, x.text),
-              traceLong ? React.createElement('button', { className: 'pvq-expand', onClick: () => toggleTraceItem(i) }, traceExp ? '收拢 ▴' : '展开 ▾') : null,
+              itemLong ? React.createElement('button', { className: 'pvq-expand', onClick: () => toggleTraceItem(i) }, traceExp ? '收拢 ▴' : '展开 ▾') : null,
             )
           }),
         ) : null,
