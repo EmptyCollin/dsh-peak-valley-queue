@@ -760,7 +760,13 @@ console.log('== smoke-host: confirmation input merges into the held confirming t
   h.insert(m2)
   s = await h.getState()
   ok(s.tasks.length === 1 && s.paused === false, 'confirmation did NOT create a new task; pause cleared')
-  ok(s.tasks[0].status === 'running' && s.tasks[0].text.indexOf('[用户确认] 我选方案A') >= 0, 'confirmation merged into the same task and it dispatched')
+  ok(s.inflightTaskId !== null && s.tasks[0].status === 'running' && s.tasks[0].text.indexOf('[用户确认] 我选方案A') >= 0, 'confirmation merged into the same task and it is tracked as running')
+  ok(h.agent.inbox.items.some(x => x.id === 'm2'), 'the confirmation message stays in the inbox (visible in chat)')
+  // the agent answers the confirmation directly; the turn completes the task
+  h.claim(m2, 94)
+  h.endTurn(94, 'completed', {})
+  s = await h.getState()
+  ok(s.tasks.length === 0 && s.inflightTaskId === null && !s.paused, 'task completed and removed after the confirmation turn')
 }
 
 console.log('== smoke-host: reload-state re-reads the session file (no crash, bucket kept) ==')

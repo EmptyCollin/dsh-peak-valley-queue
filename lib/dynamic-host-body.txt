@@ -677,28 +677,45 @@ function createHostCore(ctx, io, opts) {
       } catch (e) {}
       return
     }
+    // dsh-todo confirmation: while the queue is paused awaiting a user
+    // confirmation (task-confirming), the next input IS that confirmation.
+    // Merge it into the held task (NOT a new task) AND keep the user's own
+    // message in the inbox so it shows in the chat and the agent answers it
+    // directly — no followup copy, no second dispatch. Must run BEFORE the
+    // generic inbox.remove below.
+    const confirmTask = b.state.tasks.find(t => t.status === 'confirming')
+    if (confirmTask && b.state.paused && b.state.pausedReason === 'task-confirming') {
+      confirmTask.text = confirmTask.text + '\n\n[用户确认] ' + extractText(m)
+      confirmTask.status = 'running'
+      confirmTask.error = null
+      b.state.paused = false
+      b.state.pausedReason = null
+      markSeen(b, m.id)
+      b.inflight = {
+        taskId: confirmTask.id,
+        messageId: m.id,
+        agentId: payload.agent.id,
+        turn: null,
+        errorSeen: false,
+        sawReply: false,
+        sawTodo: false,
+        markerOk: !b.state.strictMode,
+        markerNeedMore: false,
+        task: confirmTask,
+        index: b.state.tasks.indexOf(confirmTask),
+        dispatchedAt: Date.now(),
+      }
+      b.state.inflightTaskId = confirmTask.id
+      scheduleSave(b)
+      console.log('[pvq] confirmation merged into ' + confirmTask.id + ' (kept in chat, not a new task)')
+      return
+    }
     try {
       payload.agent.inbox.remove(m.id)
     } catch (e) {
       return
     }
     markSeen(b, m.id)
-    // dsh-todo confirmation: while the queue is paused awaiting a user
-    // confirmation (task-confirming), the next input IS that confirmation —
-    // merge it into the held task instead of creating a separate task, then
-    // run it immediately.
-    const confirmTask = b.state.tasks.find(t => t.status === 'confirming')
-    if (confirmTask && b.state.paused && b.state.pausedReason === 'task-confirming') {
-      confirmTask.text = confirmTask.text + '\n\n[用户确认] ' + extractText(m)
-      confirmTask.status = 'pending'
-      confirmTask.error = null
-      b.state.paused = false
-      b.state.pausedReason = null
-      scheduleSave(b)
-      console.log('[pvq] confirmation merged into ' + confirmTask.id + ' (not a new task)')
-      maybeDispatch(b)
-      return
-    }
     // Always queue — paused or not. Silently dropping the user's message
     // (remove from inbox + discard) eats it with no trace: not in chat, not
     // in the queue, never sent. While paused the dispatch gate below keeps

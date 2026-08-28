@@ -564,24 +564,39 @@ function createHostCore(ctx, io, opts) {
       } catch (e) {}
       return
     }
+    const confirmTask = b.state.tasks.find(t => t.status === 'confirming')
+    if (confirmTask && b.state.paused && b.state.pausedReason === 'task-confirming') {
+      confirmTask.text = confirmTask.text + '\n\n[用户确认] ' + extractText(m)
+      confirmTask.status = 'running'
+      confirmTask.error = null
+      b.state.paused = false
+      b.state.pausedReason = null
+      markSeen(b, m.id)
+      b.inflight = {
+        taskId: confirmTask.id,
+        messageId: m.id,
+        agentId: payload.agent.id,
+        turn: null,
+        errorSeen: false,
+        sawReply: false,
+        sawTodo: false,
+        markerOk: !b.state.strictMode,
+        markerNeedMore: false,
+        task: confirmTask,
+        index: b.state.tasks.indexOf(confirmTask),
+        dispatchedAt: Date.now(),
+      }
+      b.state.inflightTaskId = confirmTask.id
+      scheduleSave(b)
+      console.log('[pvq] confirmation merged into ' + confirmTask.id + ' (kept in chat, not a new task)')
+      return
+    }
     try {
       payload.agent.inbox.remove(m.id)
     } catch (e) {
       return
     }
     markSeen(b, m.id)
-    const confirmTask = b.state.tasks.find(t => t.status === 'confirming')
-    if (confirmTask && b.state.paused && b.state.pausedReason === 'task-confirming') {
-      confirmTask.text = confirmTask.text + '\n\n[用户确认] ' + extractText(m)
-      confirmTask.status = 'pending'
-      confirmTask.error = null
-      b.state.paused = false
-      b.state.pausedReason = null
-      scheduleSave(b)
-      console.log('[pvq] confirmation merged into ' + confirmTask.id + ' (not a new task)')
-      maybeDispatch(b)
-      return
-    }
     addTask(b, extractText(m))
     console.log('[pvq] intercepted input -> queue (' + m.id + ')' + (b.state.paused ? ' (paused: waiting)' : ''))
     maybeDispatch(b)
